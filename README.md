@@ -50,6 +50,18 @@ This repository automates the deployment of an **air-gapped Single Node OpenShif
 
 Python dependencies (sushy, sushy-oem-idrac, pytest, flake8) are installed by `make deps`, which creates a `.venv` and installs into it to avoid system Python conflicts (e.g. externally-managed-environment on Debian/Ubuntu).
 
+### Rootless operation
+
+The whole flow is designed to run as a normal (non-root) user. Two prerequisites are the only place where elevation can be needed, and both degrade gracefully:
+
+- **nmstate / `nmstatectl`** — `preflight` auto-installs it via the distro package manager, and if `apt` cannot provide it it falls back to `pip install nmstate` (into the `.venv`). No elevation required.
+- **sshpass** — used for the non-interactive `ssh-copy-id` to the webcache host. `preflight` tries to install it through the package manager. That path needs write access to the system package manager:
+  - If you can `sudo` once to install `sshpass`, preflight succeeds.
+  - If there is **no sudo** (purely rootless CI, ephemeral runners, locked-down host), `preflight` will warn that sshpass is missing instead of aborting. In that case either:
+    1. install `sshpass` once with appropriate privileges, **or**
+    2. pre-stage the key: copy your public key to the webcache host yourself, so `ensure-ssh-key` sees an existing key and does not need `sshpass`.
+  Either way the rest of the install proceeds without root.
+
 ## Quick start
 
 ```bash

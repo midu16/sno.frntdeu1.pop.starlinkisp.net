@@ -1098,8 +1098,13 @@ def cmd_preflight(args):
         ok = False
     if not ensure_nmstatectl():
         ok = False
+    # sshpass is the only prerequisite that is optional: it is only needed for
+    # the non-interactive ssh-copy-id to the webcache host. When it cannot be
+    # installed in a rootless environment, warn and continue so the rest of the
+    # install can still run (e.g. once the key is pre-staged).
     if not ensure_sshpass():
-        ok = False
+        print("  WARNING: sshpass unavailable; non-interactive webcache key "
+              "copy will fail unless the key is pre-staged.", file=sys.stderr)
     for tool in ("oc", "openssl"):
         if check_command(tool):
             print(f"  {tool}: OK")

@@ -136,7 +136,7 @@ deps:
 # destructive re-provision when a live cluster API is already reachable); delete
 # workdir/ to force a clean reinstall.
 install: deps
-	$(SNO) install $(OCP_FLAG) $(RELEASE_FLAG) --state $(STATE) $(EXTRA)
+	$(SNO) $(OCP_FLAG) $(RELEASE_FLAG) --state $(STATE) $(EXTRA) install
 
 # ---- Individual steps --------------------------------------------------------
 
@@ -147,7 +147,7 @@ ssh-key: deps
 	$(SNO) ensure-ssh-key --state $(STATE)
 
 extract-installer: deps
-	$(SNO) extract-installer $(OCP_FLAG) $(RELEASE_FLAG) --state $(STATE)
+	$(SNO) $(OCP_FLAG) $(RELEASE_FLAG) --state $(STATE) extract-installer
 
 prepare-configs: deps
 	$(SNO) prepare-configs --state $(STATE)

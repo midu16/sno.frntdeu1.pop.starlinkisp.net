@@ -142,6 +142,70 @@ def _env_int(name: str, default: int, minimum: int = 0) -> int:
         return default
 
 
+def load_state(path: str = "config/sno-state.yaml") -> dict:
+    """Load and lightly validate the desired-state YAML (single source of truth).
+
+    Returns the parsed ``spec`` mapping, or raises ``InstallerError``. YAML is
+    parsed with the project's PyYAML dependency; a missing file is a hard
+    error so a typo in --state fails fast instead of silently defaulting.
+    """
+    from yaml import safe_load  # imported lazily: not needed except for --state
+
+    p = Path(path)
+    if not p.is_file():
+        raise InstallerError(f"state file not found: {path}")
+    try:
+        data = safe_load(p.read_text(encoding="utf-8"))
+    except Exception as exc:  # noqa: BLE001 - surface a clean installer error
+        raise InstallerError(f"could not parse state file {path}: {exc}") from exc
+    if not isinstance(data, dict) or "spec" not in data:
+        raise InstallerError(f"state file {path} must contain a top-level 'spec' mapping")
+    return data["spec"]
+
+
+def resolve_state(args):
+    """Merge the desired-state spec into the module-level DEFAULTS.
+
+    Values flow through the existing ``_attr`` / env resolution paths: the state
+    file wins over the built-in DEFAULTS, but process-environment overrides
+    (OCP_VERSION, RELEASE_IMAGE, IDRAC_IP, IDRAC_USER, IDRAC_PW,
+    IDRAC_DEPLOY_*_SEC, ...) still win over the state file — matching the Go
+    installer's precedence. This is the only place that reads the state, so the
+    rest of the installer (argparse defaults, runtime lookups) needs no change.
+
+    ``None``/missing keys are left untouched so the built-in DEFAULTS survive a
+    partial state file.
+    """
+    state_path = getattr(args, "state", None) or "config/sno-state.yaml"
+    spec = load_state(state_path)
+
+    def set_default(key, value):
+        if value is not None:
+            DEFAULTS[key] = value
+
+    # spec.<openshift>
+    ocp = spec.get("openshift", {})
+    set_default("ocp_version", ocp.get("version"))
+    # spec.<networking>.nodeIP -> cluster_ip (used when no kubeconfig is present)
+    net = spec.get("networking", {})
+    set_default("cluster_ip", net.get("nodeIP"))
+    # spec.<idrac>
+    idrac = spec.get("idrac", {})
+    set_default("idrac_ip", idrac.get("host"))
+    set_default("idrac_user", idrac.get("user"))
+    # spec.<webcache>
+    webcache = spec.get("webcache", {})
+    set_default("remote_user", webcache.get("user"))
+    set_default("remote_host", webcache.get("host"))
+    set_default("remote_path", webcache.get("remotePath"))
+    # spec.<installer>
+    installer = spec.get("installer", {})
+    set_default("workdir", installer.get("workDir"))
+    set_default("src_dir", installer.get("srcDir"))
+    set_default("installer", installer.get("installer"))
+    return spec
+
+
 def _api_ready_wait_sec(args=None) -> int:
     if args is not None:
         v = getattr(args, "api_ready_wait_sec", None)
@@ -1692,6 +1756,15 @@ def build_parser():
     sub = parser.add_subparsers(dest="command")
     sub.required = True
 
+    parser.add_argument(
+        "--state",
+        dest="state",
+        default="config/sno-state.yaml",
+        help="Path to the desired-state YAML (single source of truth). "
+        "Overrides: OCP_VERSION, RELEASE_IMAGE, IDRAC_IP, IDRAC_USER, IDRAC_PW, "
+        "IDRAC_DEPLOY_*_SEC.",
+    )
+
     sub.add_parser("preflight", help="Check/install all prerequisites")
     sub.add_parser("ensure-ssh-key", help="Generate SSH key and copy to webcache host")
     sub.add_parser("extract-installer", help="Extract openshift-install from OCP release")
@@ -1851,6 +1924,20 @@ DISPATCH = {
 def main():
     parser = build_parser()
     args = parser.parse_args()
+    # Single source of truth: load the desired-state spec and merge its
+    # values over the built-in DEFAULTS. Process env vars still win over the
+    # state file (see resolve_state), so CI can override OCP_VERSION etc.
+    try:
+        resolve_state(args)
+    except InstallerError as e:
+        print(f"ERROR: {e}", file=sys.stderr)
+        sys.exit(1)
+    # Process-environment OCP_VERSION wins over the state file. argparse already
+    # captured args.ocp_version from the built-in default; env override must not
+    # be shadowed by that captured value, so apply it explicitly here.
+    env_ocp = os.environ.get("OCP_VERSION")
+    if env_ocp:
+        args.ocp_version = env_ocp
     try:
         DISPATCH[args.command](args)
     except InstallerError as e:

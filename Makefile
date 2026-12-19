@@ -1,68 +1,91 @@
-SCRIPT    = idrac_sushy.py
-TEST_FILE = test_idrac_sushy.py
-VENV_DIR  = .venv
-# Use venv Python when present (after make deps), else system python3
-PYTHON    = $(or $(wildcard $(VENV_DIR)/bin/python3),python3)
-PYTEST    = $(PYTHON) -m pytest
+# SNO OpenShift Installer — Python automation
+#
+# The install pipeline and iDRAC (Redfish) control are implemented in Python:
+#   idrac_sushy.py     — production CLI (subcommands, iDRAC virtual-media flow)
+#   sno_installer/     — thin package over idrac_sushy.py (Settings + errors)
+#   scripts/           — post-install / day-2 operators, MCO recovery, diagnostics
+#
+# This Makefile drives that CLI through a local virtualenv (.venv). `make deps`
+# creates the venv and installs requirements.txt. No Go toolchain is required.
 
+PYTHON      ?= python3
+VENV        ?= .venv
+VENV_PYTHON ?= $(VENV)/bin/python
+PIP         ?= $(VENV_PYTHON) -m pip
+STATE       ?= config/sno-state.yaml
+REQS        = requirements.txt
+
+# The installer is run directly (not installed), so we point at the script.
+SNO         = $(VENV_PYTHON) idrac_sushy.py
+
+# Release selection. OCP_VERSION (X.Y.Z[-ec/fc/rc.N]) maps to the public quay
+# tag; RELEASE_IMAGE (full pullspec) wins and is used verbatim for CI
+# nightlies / mirrored images that do not follow that pattern.
+OCP_VERSION   ?=
+OCP_FLAG      = $(if $(OCP_VERSION),--ocp-version $(OCP_VERSION),)
+RELEASE_IMAGE ?=
+RELEASE_FLAG  = $(if $(RELEASE_IMAGE),--release-image $(RELEASE_IMAGE),)
+
+# Virtual media / deploy pacing and install-retry knobs consumed by the installer
+# (see internal docs in idrac_sushy.py). Kept as plain exports so the running
+# process sees them.
 export IDRAC_PW
 export IDRAC_IP
 export IDRAC_USER
-# Optional: openshift-install allows ~90m per wait-for install-complete; default 2 attempts in idrac_sushy.py
+
 export INSTALL_WAIT_ATTEMPTS
-# Optional: after primary waits fail, extra install-complete rounds if kubeconfig exists (see idrac_sushy.py)
 export REMEDIATION_INSTALL_WAIT_ATTEMPTS
-# Optional: wait for kube-apiserver /readyz between install-complete retries (SNO reboot)
 export API_READY_WAIT_SEC
 export API_READY_POLL_SEC
 export API_READY_SETTLE_SEC
 export API_READY_STABLE_POLLS
-# Optional: active MCO remediation between wait attempts (align annotations, CSRs, MCD restart)
 export SKIP_MC_REMEDIATION
 export MC_REMEDIATION_WAIT_SEC
 export FIX_WORKLOAD_PINNING
-# Optional: copy-iso / iDRAC deploy pacing (see idrac_sushy.py)
 export POST_COPY_ISO_SLEEP_SEC
 export ISO_HTTP_PROBE
 export IDRAC_DEPLOY_AFTER_EJECT_SEC
 export IDRAC_DEPLOY_AFTER_INSERT_SEC
 export IDRAC_DEPLOY_BEFORE_RESTART_SEC
 export IDRAC_DEPLOY_AFTER_RESTART_SEC
-OCP_VERSION ?=
-OCP_FLAG     = $(if $(OCP_VERSION),--ocp-version $(OCP_VERSION),)
 
 .DEFAULT_GOAL := help
 
-.PHONY: help deps install preflight ssh-key extract-installer prepare-configs \
-        build-iso copy-iso deploy status eject restart power-on power-off \
-        set-boot-cd set-boot-hdd wait-power-on wait-install \
-        test test-verbose test-coverage lint clean
+.PHONY: help deps test test-verbose test-coverage lint clean tidy \
+        install preflight ssh-key extract-installer prepare-configs \
+        build-iso copy-iso insert deploy wait-install wait-install-remediate \
+        remediate-mco status eject set-boot-cd set-boot-hdd restart \
+        power-on power-off wait-power-on diagnostics
 
-# ---- Help -------------------------------------------------------------------
+# ---- Help --------------------------------------------------------------------
 
 help:
 	@echo ""
-	@echo "SNO OpenShift Installer — Makefile targets"
+	@echo "SNO OpenShift Installer (Python) — Makefile targets"
 	@echo ""
 	@echo "  Setup"
-	@echo "    deps               Create .venv (if needed) and pip install -r requirements.txt"
-	@echo "    clean              Remove workdir, caches, openshift-install"
+	@echo "    deps             Create .venv and install requirements.txt"
+	@echo "    clean            Remove .venv, caches, workdir, openshift-install"
 	@echo ""
 	@echo "  Full workflow"
-	@echo "    install            Full end-to-end SNO installation"
+	@echo "    install          Full end-to-end SNO installation (idempotent)"
 	@echo ""
 	@echo "  Individual steps"
-	@echo "    preflight          Check/install prerequisites"
-	@echo "    ssh-key            Generate SSH key and copy to webcache host"
-	@echo "    extract-installer  Extract openshift-install from OCP release"
-	@echo "    prepare-configs    Prepare workdir with templated configs"
-	@echo "    build-iso          Build agent ISO"
-	@echo "    copy-iso           SCP ISO to webcache host"
-	@echo "    deploy             iDRAC: eject → insert → boot-cd → restart → wait"
-	@echo "    wait-install       Wait for install-complete"
+	@echo "    preflight        Check prerequisites"
+	@echo "    ssh-key          Generate SSH key and install on webcache host"
+	@echo "    extract-installer  Extract openshift-install from the OCP release"
+	@echo "    prepare-configs    Stage workdir with templated configs"
+	@echo "    build-iso          Build the agent ISO"
+	@echo "    copy-iso           SFTP the ISO to the webcache host (+ HTTP probe)"
+	@echo "    insert <iso-url>   Mount virtual media from URL"
+	@echo "    deploy <iso-url>   iDRAC: eject -> insert -> boot-cd -> restart -> wait"
+	@echo "    wait-install       Wait for install-complete (API-ready gates)"
+	@echo "    wait-install-remediate  wait-install + MCO remediation + extra rounds"
+	@echo "    remediate-mco      Stuck-MachineConfig recovery procedure"
+	@echo "    diagnostics        Collect install-failure artifact bundle"
 	@echo ""
 	@echo "  iDRAC operations"
-	@echo "    status             Show system model, power state, virtual media"
+	@echo "    status             Show model, power state, virtual media"
 	@echo "    eject              Eject virtual media"
 	@echo "    set-boot-cd        Set one-time boot to VirtualCD"
 	@echo "    set-boot-hdd       Set one-time boot to HDD"
@@ -71,125 +94,134 @@ help:
 	@echo "    power-off          Force power off server"
 	@echo "    wait-power-on      Wait for power-on state"
 	@echo ""
-	@echo "  Testing"
-	@echo "    test               Run functional tests"
-	@echo "    test-verbose       Run tests with stdout capture disabled"
-	@echo "    test-coverage      Run tests with coverage report"
-	@echo "    lint               Run flake8 linter"
+	@echo "  Testing / quality"
+	@echo "    test             Run the pytest suite (test_idrac_sushy.py)"
+	@echo "    test-verbose     pytest with -v"
+	@echo "    test-coverage    pytest with coverage, build htmlcov/"
+	@echo "    lint             flake8 style checks"
 	@echo ""
 	@echo "  Environment / Make variables"
-	@echo "    IDRAC_PW           iDRAC password (required for iDRAC ops)"
-	@echo "    IDRAC_IP           iDRAC IP (default: 192.168.1.228)"
-	@echo "    IDRAC_USER         iDRAC username (default: root)"
-	@echo "    INSTALL_WAIT_ATTEMPTS        Primary install-complete retries (default: 2)"
-	@echo "    REMEDIATION_INSTALL_WAIT_ATTEMPTS  Extra rounds after primary failure if kubeconfig exists (default: 0)"
-	@echo "    API_READY_WAIT_SEC          Wait for /readyz between wait-for retries (default: 1800; 0=off)"
-	@echo "    API_READY_SETTLE_SEC        Settle after /readyz stable before retry (default: 90)"
-	@echo "    API_READY_STABLE_POLLS     Consecutive /readyz successes required (default: 3)"
-	@echo "    POST_COPY_ISO_SLEEP_SEC     Wait after scp before iDRAC (default: 0)"
-	@echo "    ISO_HTTP_PROBE              1/true: range-GET ISO URL after copy (default: off)"
-	@echo "    IDRAC_DEPLOY_*_SEC          Deploy pacing (defaults in idrac_sushy.cmd_deploy)"
-	@echo "    OCP_VERSION        OpenShift version (default: 4.22.0-ec.3)"
+	@echo "    IDRAC_PW           iDRAC password (required for iDRAC ops; never committed)"
+	@echo "    IDRAC_IP           iDRAC IP (default 192.168.1.228, from the state)"
+	@echo "    IDRAC_USER         iDRAC username (default root, from the state)"
+	@echo "    STATE              desired-state YAML (default $(STATE))"
+	@echo "    OCP_VERSION        OpenShift version X.Y.Z[-ec/fc/rc.N]"
+	@echo "    RELEASE_IMAGE      release image pullspec override (CI nightlies)"
+	@echo "    OCP_VERSION / RELEASE_IMAGE and the pacing/retry knobs above are passed through"
 	@echo ""
 	@echo "  Examples"
-	@echo "    make install IDRAC_PW='pass' OCP_VERSION=4.18.6"
-	@echo "    make extract-installer OCP_VERSION=4.17.0"
+	@echo "    make deps"
 	@echo "    make status IDRAC_PW='pass'"
+	@echo "    make install IDRAC_PW='pass' OCP_VERSION=5.0.2"
+	@echo "    make install RELEASE_IMAGE=registry.example.com/ocp-release:5.0.2-x86_64'
+	@echo "    make deploy ISO_URL='http://192.168.1.21:8080/OSs/agent.x86_64.iso'"
 	@echo ""
 
-# ---- Setup ------------------------------------------------------------------
+# ---- Setup -------------------------------------------------------------------
 
-# Create .venv if missing and install deps (avoids externally-managed-environment on Debian/Ubuntu)
 deps:
-	@if [ ! -d "$(VENV_DIR)" ]; then \
-		echo "Creating virtual environment in $(VENV_DIR)..."; \
-		if ! python3 -m venv $(VENV_DIR) 2>/dev/null; then \
-			echo "python3-venv missing. Installing (OS detection)..."; \
-			if command -v apt-get >/dev/null 2>&1; then sudo apt-get update -qq && sudo apt-get install -y python3-venv python3-full; \
-			elif command -v dnf >/dev/null 2>&1; then sudo dnf install -y python3-virtualenv; \
-			elif command -v yum >/dev/null 2>&1; then sudo yum install -y python3-virtualenv; \
-			else echo "ERROR: Install python3-venv (Debian/Ubuntu) or python3-virtualenv (RHEL/Fedora) and re-run make deps"; exit 1; fi; \
-			python3 -m venv $(VENV_DIR); \
-		fi; \
-	fi; \
-	$(VENV_DIR)/bin/pip install --upgrade pip; \
-	$(VENV_DIR)/bin/pip install -r requirements.txt
-	@echo "Dependencies installed. Use: make install (or $(VENV_DIR)/bin/python3 $(SCRIPT) ...)"
-
-clean:
-	rm -rf workdir/ openshift-install __pycache__ .pytest_cache htmlcov .coverage
-	find . -name '*.pyc' -delete 2>/dev/null || true
+	@if [ ! -x "$(VENV_PYTHON)" ]; then \
+		echo "Creating virtualenv at $(VENV) ..."; \
+		$(PYTHON) -m venv $(VENV); \
+	else \
+		echo "Virtualenv $(VENV) already exists; refreshing pip ..."; \
+	fi
+	@echo "Installing $(REQS) ..."
+	$(PIP) install --upgrade pip >/dev/null 2>&1 || true
+	$(PIP) install -r $(REQS)
 
 # ---- Full workflow -----------------------------------------------------------
 
-install:
-	$(PYTHON) $(SCRIPT) $(OCP_FLAG) install
+# install runs the full end-to-end pipeline. It is idempotent (skips the
+# destructive re-provision when a live cluster API is already reachable); delete
+# workdir/ to force a clean reinstall.
+install: deps
+	$(SNO) install $(OCP_FLAG) $(RELEASE_FLAG) --state $(STATE) $(EXTRA)
 
 # ---- Individual steps --------------------------------------------------------
 
-preflight:
-	$(PYTHON) $(SCRIPT) preflight
+preflight: deps
+	$(SNO) preflight --state $(STATE)
 
-ssh-key:
-	$(PYTHON) $(SCRIPT) ensure-ssh-key
+ssh-key: deps
+	$(SNO) ensure-ssh-key --state $(STATE)
 
-extract-installer:
-	$(PYTHON) $(SCRIPT) $(OCP_FLAG) extract-installer
+extract-installer: deps
+	$(SNO) extract-installer $(OCP_FLAG) $(RELEASE_FLAG) --state $(STATE)
 
-prepare-configs:
-	$(PYTHON) $(SCRIPT) prepare-configs
+prepare-configs: deps
+	$(SNO) prepare-configs --state $(STATE)
 
-build-iso:
-	$(PYTHON) $(SCRIPT) build-iso
+build-iso: deps
+	$(SNO) build-iso --state $(STATE)
 
-copy-iso:
-	$(PYTHON) $(SCRIPT) copy-iso
+copy-iso: deps
+	$(SNO) copy-iso --state $(STATE)
 
-deploy:
-	$(PYTHON) $(SCRIPT) deploy $(ISO_URL)
+# deploy / insert require the ISO URL (pass via ISO_URL).
+insert: deps
+	$(SNO) insert $(ISO_URL) --state $(STATE)
 
-wait-install:
-	$(PYTHON) $(SCRIPT) wait-install
+deploy: deps
+	$(SNO) deploy $(ISO_URL) --state $(STATE)
 
-remediate-mco:
-	$(PYTHON) $(SCRIPT) remediate-mco
+wait-install: deps
+	$(SNO) wait-install --state $(STATE)
 
-# ---- iDRAC operations -------------------------------------------------------
+wait-install-remediate: deps
+	$(SNO) wait-install --state $(STATE)
 
-status:
-	$(PYTHON) $(SCRIPT) status
+# diagnostics collects the install-failure artifact bundle via the shell helper.
+diagnostics:
+	@chmod +x scripts/collect_abi_install_diagnostics.sh && scripts/collect_abi_install_diagnostics.sh
 
-eject:
-	$(PYTHON) $(SCRIPT) eject
+# ---- iDRAC operations --------------------------------------------------------
 
-set-boot-cd:
-	$(PYTHON) $(SCRIPT) set-boot-cd
+status: deps
+	$(SNO) status --state $(STATE)
 
-set-boot-hdd:
-	$(PYTHON) $(SCRIPT) set-boot-hdd
+eject: deps
+	$(SNO) eject --state $(STATE)
 
-restart:
-	$(PYTHON) $(SCRIPT) restart
+set-boot-cd: deps
+	$(SNO) set-boot-cd --state $(STATE)
 
-power-on:
-	$(PYTHON) $(SCRIPT) power-on
+set-boot-hdd: deps
+	$(SNO) set-boot-hdd --state $(STATE)
 
-power-off:
-	$(PYTHON) $(SCRIPT) power-off
+restart: deps
+	$(SNO) restart --state $(STATE)
 
-wait-power-on:
-	$(PYTHON) $(SCRIPT) wait-power-on
+power-on: deps
+	$(SNO) power-on --state $(STATE)
 
-# ---- Testing -----------------------------------------------------------------
+power-off: deps
+	$(SNO) power-off --state $(STATE)
 
-test:
-	$(PYTEST) $(TEST_FILE) -v
+wait-power-on: deps
+	$(SNO) wait-power-on --state $(STATE)
 
-test-verbose:
-	$(PYTEST) $(TEST_FILE) -v -s
+# ---- Testing / quality -------------------------------------------------------
 
-test-coverage:
-	$(PYTEST) $(TEST_FILE) -v --cov=idrac_sushy --cov-report=term-missing --cov-report=html
+test: deps
+	$(VENV_PYTHON) -m pytest -q
 
-lint:
-	$(PYTHON) -m flake8 $(SCRIPT) $(TEST_FILE) --max-line-length=120 --ignore=E501,W503
+test-verbose: deps
+	$(VENV_PYTHON) -m pytest -v
+
+test-coverage: deps
+	$(VENV_PYTHON) -m pytest --cov=idrac_sushy --cov-report=html --cov-report=term -q
+	@echo "HTML coverage in htmlcov/index.html"
+
+lint: deps
+	$(VENV_PYTHON) -m flake8 idrac_sushy.py sno_installer/ scripts/
+
+# ---- Maintenance -------------------------------------------------------------
+
+tidy: deps
+	@echo "Dependencies pinned in $(REQS)."
+
+clean:
+	rm -rf .venv __pycache__ .pytest_cache htmlcov .coverage
+	rm -rf workdir/ openshift-install
+	find . -name '*.pyc' -delete 2>/dev/null || true

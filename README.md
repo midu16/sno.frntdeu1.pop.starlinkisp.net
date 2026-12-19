@@ -50,6 +50,18 @@ This repository automates the deployment of an **air-gapped Single Node OpenShif
 
 Python dependencies (sushy, sushy-oem-idrac, pytest, flake8) are installed by `make deps`, which creates a `.venv` and installs into it to avoid system Python conflicts (e.g. externally-managed-environment on Debian/Ubuntu).
 
+### Rootless operation
+
+The whole flow is designed to run as a normal (non-root) user. Two prerequisites are the only place where elevation can be needed, and both degrade gracefully:
+
+- **nmstate / `nmstatectl`** — `preflight` auto-installs it via the distro package manager, and if `apt` cannot provide it it falls back to `pip install nmstate` (into the `.venv`). No elevation required.
+- **sshpass** — used for the non-interactive `ssh-copy-id` to the webcache host. `preflight` tries to install it through the package manager. That path needs write access to the system package manager:
+  - If you can `sudo` once to install `sshpass`, preflight succeeds.
+  - If there is **no sudo** (purely rootless CI, ephemeral runners, locked-down host), `preflight` will warn that sshpass is missing instead of aborting. In that case either:
+    1. install `sshpass` once with appropriate privileges, **or**
+    2. pre-stage the key: copy your public key to the webcache host yourself, so `ensure-ssh-key` sees an existing key and does not need `sshpass`.
+  Either way the rest of the install proceeds without root.
+
 ## Quick start
 
 ```bash
@@ -59,11 +71,16 @@ make deps
 # Set iDRAC password (or use idrac_pw.enc and passphrase when prompted)
 export IDRAC_PW='your-idrac-password'
 
-# Run full SNO install (default OCP version is defined in idrac_sushy.py)
+# Run full SNO install (default OCP version is defined in idrac_sushy.py: 5.0.0-ec.6)
 make install
 
-# Or specify an OpenShift version
+# Or specify an OpenShift version (X.Y.Z with optional -ec.N/-fc.N/-rc.N suffix)
+make install OCP_VERSION=5.0.0-ec.6
 make install OCP_VERSION=4.19.23
+
+# Or point at a specific release image (pre-GA / mirrored / CI images whose tag
+# does not follow the public quay `:<version>-x86_64` pattern)
+make install RELEASE_IMAGE=quay.io/openshift-release-dev/ocp-release:5.0.0-ec.6-x86_64
 ```
 
 The install workflow: preflight → ensure SSH key → extract `openshift-install` → prepare configs → build agent ISO → copy ISO to webcache host → iDRAC deploy (eject, insert, set boot to VirtualCD, restart, wait for power on) → wait for install-complete (with **API readiness gates** between retries so SNO MachineConfig reboots that produce `no route to host` / `connection refused` do not immediately burn another ~40m wait-for window — env `API_READY_WAIT_SEC` / `API_READY_SETTLE_SEC`; and optional **remediation**: if those waits exhaust but `workdir/auth/kubeconfig` exists, more `wait-for install-complete` rounds — env `REMEDIATION_INSTALL_WAIT_ATTEMPTS`, default `0` offline; the GitHub workflow defaults it to `3`).
@@ -94,13 +111,21 @@ Individual iDRAC operations: `make status`, `make eject`, `make set-boot-cd`, `m
 ## Post-install
 
 ```bash
-export KUBECONFIG=$(pwd)/workdir/auth/kubeconfig
+export KUBECONFIG=$(pwd)/workdir/auth/kubeconfig   # or ./kubeconfig
 
-# Install Day-2 operators (idempotent)
-oc apply -f ./abi-master-0/extra-manifests/operator-install/
+# Phase 1: storage/network operators (LVMS, SR-IOV, …) before AllNamespaces operators
+for f in 99_03_lvms.yaml 99_05_sriov.yaml 99_04_ptp.yaml 99_02_logging.yaml 99_08_lightspeed.yaml; do
+  oc apply -f "./abi-master-0/extra-manifests/operator-install/${f}"
+done
 
-# Approve InstallPlans, wait for LVMS/SR-IOV, apply operator-config manifests
+# Wait for Manual InstallPlans, approve them, wait for LVMS/SR-IOV CSVs, apply CRs
 ./.venv/bin/python3 scripts/apply_operator_config.py
+
+# Phase 2: AllNamespaces operators + MinIO (needs lvms-vg1 StorageClass)
+for f in 99_01_argo.yaml 99_09_rhoai.yaml 99_10_snr.yaml 99_07_minio.yaml 99_07_minio_routes.yaml; do
+  oc apply -f "./abi-master-0/extra-manifests/operator-install/${f}"
+done
+./.venv/bin/python3 scripts/apply_operator_config.py --approve-only
 
 # Optional: supplementary node_exporter metrics (see docs/node-exporter-zoneinfo*.md)
 oc apply -k ./abi-master-0/extra-manifests/node-exporter-zoneinfo/
@@ -119,7 +144,7 @@ make lint          # flake8 on idrac_sushy.py and test_idrac_sushy.py
 
 ## CI/CD
 
-The workflow [.github/workflows/install.yml](./.github/workflows/install.yml) provides a manual trigger (`workflow_dispatch`) to run a full SNO install on a self-hosted runner. It uses secrets for `IDRAC_PW` and workflow inputs for the OpenShift version, primary `INSTALL_WAIT_ATTEMPTS`, post-failure **`REMEDIATION_INSTALL_WAIT_ATTEMPTS`**, and **ISO/iDRAC pacing** (defaults: **120s** post-`scp`, **120s** after Virtual CD insert, **30s** after boot-order before `ForceRestart`, **45s** after restart; optional **HTTP range probe** of the ISO URL). On install failure it uploads **`abi-install-diagnostics`**. The job checks out the repo, runs `make deps`, then `make install` with `PATH` including `.venv/bin`. After the cluster is up it applies `operator-install`, validates cluster operators, runs `scripts/apply_operator_config.py`, and applies `node-exporter-zoneinfo`.
+The workflow [.github/workflows/install.yml](./.github/workflows/install.yml) provides a manual trigger (`workflow_dispatch`) to run a full SNO install on a self-hosted runner. It uses secrets for `IDRAC_PW` and workflow inputs for the OpenShift version, primary `INSTALL_WAIT_ATTEMPTS`, post-failure **`REMEDIATION_INSTALL_WAIT_ATTEMPTS`**, and **ISO/iDRAC pacing** (defaults: **120s** post-`scp`, **120s** after Virtual CD insert, **30s** after boot-order before `ForceRestart`, **45s** after restart; optional **HTTP range probe** of the ISO URL). On install failure it uploads **`abi-install-diagnostics`**. The job checks out the repo, runs `make deps`, then `make install` with `PATH` including `.venv/bin`. After the cluster is up it applies **critical** `operator-install` manifests (LVMS/SR-IOV first), validates cluster operators, runs `scripts/apply_operator_config.py` (waits for InstallPlans before approval), applies remaining operators (GitOps/RHOAI/SNR/MinIO) with `--approve-only`, and applies `node-exporter-zoneinfo`.
 
 ## Use cases
 

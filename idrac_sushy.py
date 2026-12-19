@@ -58,7 +58,7 @@ DEFAULTS = {
     "workdir": "./workdir",
     "src_dir": "./abi-master-0",
     "installer": "./openshift-install",
-    "ocp_version": "4.22.0-ec.3",
+    "ocp_version": "5.0.0-ec.6",
     "idrac_ip": "192.168.1.228",
     "idrac_user": "root",
     "remote_user": "rock",
@@ -69,6 +69,10 @@ DEFAULTS = {
     "ssh_key": str(Path.home() / ".ssh" / "id_ed25519.pub"),
     "registry_auth": str(Path.home() / ".docker" / "config.json"),
 }
+
+# X.Y.Z with an optional pre-release suffix (ec = engineering candidate,
+# fc/rc = feature/release candidate), e.g. 5.0.0-ec.6, 4.22.0-ec.3, 4.18.6.
+_OCP_VERSION_RE = re.compile(r"^\d+\.\d+\.\d+(?:-(?:ec|fc|rc)\.\d+)?$")
 
 _API_SERVER_RE = re.compile(r"(?m)^\s*server:\s*(\S+)\s*$")
 _RENDEZVOUS_IP_RE = re.compile(r"(?m)^\s*rendezvousIP:\s*(\S+)\s*$")
@@ -136,6 +140,78 @@ def _env_int(name: str, default: int, minimum: int = 0) -> int:
         return max(minimum, int(raw))
     except ValueError:
         return default
+
+
+def load_state(path: str = "config/sno-state.yaml") -> dict:
+    """Load and lightly validate the desired-state YAML (single source of truth).
+
+    Returns the parsed ``spec`` mapping, or raises ``InstallerError``. YAML is
+    parsed with the project's PyYAML dependency; a missing file is a hard
+    error so a typo in --state fails fast instead of silently defaulting.
+    """
+    from yaml import safe_load  # imported lazily: not needed except for --state
+
+    p = Path(path)
+    if not p.is_file():
+        raise InstallerError(f"state file not found: {path}")
+    try:
+        data = safe_load(p.read_text(encoding="utf-8"))
+    except Exception as exc:  # noqa: BLE001 - surface a clean installer error
+        raise InstallerError(f"could not parse state file {path}: {exc}") from exc
+    if not isinstance(data, dict) or "spec" not in data:
+        raise InstallerError(f"state file {path} must contain a top-level 'spec' mapping")
+    return data["spec"]
+
+
+def resolve_state(args):
+    """Merge the desired-state spec into the module-level DEFAULTS.
+
+    Values flow through the existing ``_attr`` / env resolution paths: the state
+    file wins over the built-in DEFAULTS, but process-environment overrides
+    (OCP_VERSION, RELEASE_IMAGE, IDRAC_IP, IDRAC_USER, IDRAC_PW,
+    IDRAC_DEPLOY_*_SEC, ...) still win over the state file — matching the Go
+    installer's precedence. This is the only place that reads the state, so the
+    rest of the installer (argparse defaults, runtime lookups) needs no change.
+
+    ``None``/missing keys are left untouched so the built-in DEFAULTS survive a
+    partial state file.
+    """
+    state_path = getattr(args, "state", None) or "config/sno-state.yaml"
+    spec = load_state(state_path)
+
+    def set_default(key, value):
+        if value is not None:
+            DEFAULTS[key] = value
+
+    # spec.<openshift>
+    ocp = spec.get("openshift", {})
+    set_default("ocp_version", ocp.get("version"))
+    # spec.<networking>.nodeIP -> cluster_ip (used when no kubeconfig is present)
+    net = spec.get("networking", {})
+    set_default("cluster_ip", net.get("nodeIP"))
+    # spec.<idrac>
+    idrac = spec.get("idrac", {})
+    set_default("idrac_ip", idrac.get("host"))
+    set_default("idrac_user", idrac.get("user"))
+    # spec.<webcache>
+    webcache = spec.get("webcache", {})
+    set_default("remote_user", webcache.get("user"))
+    set_default("remote_host", webcache.get("host"))
+    set_default("remote_path", webcache.get("remotePath"))
+    # spec.<installer>
+    installer = spec.get("installer", {})
+    set_default("workdir", installer.get("workDir"))
+    set_default("src_dir", installer.get("srcDir"))
+    set_default("installer", installer.get("installer"))
+
+    # Process-environment OCP_VERSION wins over the state file. argparse already
+    # captured args.ocp_version from the built-in default; env override must not
+    # be shadowed by that captured value, so apply it here so both the state
+    # file and any env override are honored in one place.
+    env_ocp = os.environ.get("OCP_VERSION")
+    if env_ocp:
+        args.ocp_version = env_ocp
+    return spec
 
 
 def _api_ready_wait_sec(args=None) -> int:
@@ -1022,8 +1098,13 @@ def cmd_preflight(args):
         ok = False
     if not ensure_nmstatectl():
         ok = False
+    # sshpass is the only prerequisite that is optional: it is only needed for
+    # the non-interactive ssh-copy-id to the webcache host. When it cannot be
+    # installed in a rootless environment, warn and continue so the rest of the
+    # install can still run (e.g. once the key is pre-staged).
     if not ensure_sshpass():
-        ok = False
+        print("  WARNING: sshpass unavailable; non-interactive webcache key "
+              "copy will fail unless the key is pre-staged.", file=sys.stderr)
     for tool in ("oc", "openssl"):
         if check_command(tool):
             print(f"  {tool}: OK")
@@ -1110,14 +1191,35 @@ def _forget_remote_ssh_host_key(remote_user: str, remote_host: str, host: str) -
 # Extract openshift-install
 # ---------------------------------------------------------------------------
 
-def cmd_extract_installer(args):
+def _resolve_release_image(args) -> str:
+    """Return the release image to extract openshift-install from.
+
+    An explicit override (--release-image / RELEASE_IMAGE) wins and is used as-is,
+    which allows pre-GA / mirrored / CI images that do not follow the public quay
+    tag pattern. Otherwise the image is built from the (validated) OCP version, e.g.
+    5.0.0-ec.6 -> quay.io/openshift-release-dev/ocp-release:5.0.0-ec.6-x86_64.
+    """
+    override = getattr(args, "release_image", None) or os.environ.get("RELEASE_IMAGE")
+    if override:
+        return override.strip()
+
     ocp_version = _attr(args, "ocp_version")
+    if not _OCP_VERSION_RE.match(str(ocp_version)):
+        raise InstallerError(
+            f"Invalid OCP version {ocp_version!r}: expected X.Y.Z with an optional "
+            "-ec.N / -fc.N / -rc.N suffix (e.g. 5.0.0-ec.6, 4.18.6). "
+            "For a non-standard image use --release-image / RELEASE_IMAGE."
+        )
+    return f"quay.io/openshift-release-dev/ocp-release:{ocp_version}-x86_64"
+
+
+def cmd_extract_installer(args):
     registry_auth = _attr(args, "registry_auth")
 
     if not Path(registry_auth).exists():
         raise InstallerError(f"Registry auth not found: {registry_auth}")
 
-    release_image = f"quay.io/openshift-release-dev/ocp-release:{ocp_version}-x86_64"
+    release_image = _resolve_release_image(args)
     print(f"Getting release digest for {release_image} ...")
 
     result = run_cmd(
@@ -1641,7 +1743,13 @@ def build_parser():
     parser.add_argument("--src-dir", dest="src_dir", default=DEFAULTS["src_dir"],
                         help="Source config directory (install-config, agent-config)")
     parser.add_argument("--ocp-version", dest="ocp_version", default=DEFAULTS["ocp_version"],
-                        help="OpenShift version to install")
+                        help="OpenShift version to install (X.Y.Z[-ec.N/-fc.N/-rc.N], "
+                        f"e.g. 5.0.0-ec.6; default: {DEFAULTS['ocp_version']})")
+    parser.add_argument("--release-image", dest="release_image",
+                        default=os.environ.get("RELEASE_IMAGE"),
+                        help="Full release image pullspec to extract openshift-install from "
+                        "(overrides --ocp-version; env: RELEASE_IMAGE). Use for pre-GA, "
+                        "mirrored, or CI images that do not follow the public quay tag pattern.")
     parser.add_argument("--installer", default=DEFAULTS["installer"],
                         help="Path to openshift-install binary")
     parser.add_argument("--remote-user", dest="remote_user", default=DEFAULTS["remote_user"],
@@ -1660,6 +1768,15 @@ def build_parser():
 
     sub = parser.add_subparsers(dest="command")
     sub.required = True
+
+    parser.add_argument(
+        "--state",
+        dest="state",
+        default="config/sno-state.yaml",
+        help="Path to the desired-state YAML (single source of truth). "
+        "Overrides: OCP_VERSION, RELEASE_IMAGE, IDRAC_IP, IDRAC_USER, IDRAC_PW, "
+        "IDRAC_DEPLOY_*_SEC.",
+    )
 
     sub.add_parser("preflight", help="Check/install all prerequisites")
     sub.add_parser("ensure-ssh-key", help="Generate SSH key and copy to webcache host")
@@ -1820,6 +1937,14 @@ DISPATCH = {
 def main():
     parser = build_parser()
     args = parser.parse_args()
+    # Single source of truth: load the desired-state spec and merge its
+    # values over the built-in DEFAULTS. Process env vars still win over the
+    # state file (see resolve_state), so CI can override OCP_VERSION etc.
+    try:
+        resolve_state(args)
+    except InstallerError as e:
+        print(f"ERROR: {e}", file=sys.stderr)
+        sys.exit(1)
     try:
         DISPATCH[args.command](args)
     except InstallerError as e:

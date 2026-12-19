@@ -203,6 +203,14 @@ def resolve_state(args):
     set_default("workdir", installer.get("workDir"))
     set_default("src_dir", installer.get("srcDir"))
     set_default("installer", installer.get("installer"))
+
+    # Process-environment OCP_VERSION wins over the state file. argparse already
+    # captured args.ocp_version from the built-in default; env override must not
+    # be shadowed by that captured value, so apply it here so both the state
+    # file and any env override are honored in one place.
+    env_ocp = os.environ.get("OCP_VERSION")
+    if env_ocp:
+        args.ocp_version = env_ocp
     return spec
 
 
@@ -1932,12 +1940,6 @@ def main():
     except InstallerError as e:
         print(f"ERROR: {e}", file=sys.stderr)
         sys.exit(1)
-    # Process-environment OCP_VERSION wins over the state file. argparse already
-    # captured args.ocp_version from the built-in default; env override must not
-    # be shadowed by that captured value, so apply it explicitly here.
-    env_ocp = os.environ.get("OCP_VERSION")
-    if env_ocp:
-        args.ocp_version = env_ocp
     try:
         DISPATCH[args.command](args)
     except InstallerError as e:

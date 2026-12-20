@@ -72,7 +72,6 @@ spec:
     - abi-master-0/openshift/crun.yaml
     - abi-master-0/openshift/disable-cluster-network-check.yaml
     - abi-master-0/openshift/load-mpls-module.yaml
-    - abi-master-0/openshift/pao.yaml
     - abi-master-0/openshift/sctp_module_mc.yaml
     - abi-master-0/openshift/set-powersave.yaml
     - abi-master-0/openshift/systemd-pstore-master.yaml

@@ -36,7 +36,6 @@ metadata:
   name: lightspeed-operator
   namespace: openshift-lightspeed
 spec:
-  channel: stable
   installPlanApproval: Manual
   name: lightspeed-operator
   source: redhat-operators

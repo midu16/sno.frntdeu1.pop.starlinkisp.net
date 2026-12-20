@@ -25,7 +25,6 @@ metadata:
   labels:
     operators.coreos.com/self-node-remediation.openshift-workload-availability: ""
 spec:
-  channel: stable
   installPlanApproval: Manual
   name: self-node-remediation
   source: redhat-operators

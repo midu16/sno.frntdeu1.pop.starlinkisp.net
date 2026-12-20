@@ -5,7 +5,7 @@
 #
 # Requires: oc, jq; base64 on PATH (GNU base64 -w0 or BSD base64).
 # Usage:
-#   export KUBECONFIG=.../auth/kubeconfig
+#   export KUBECONFIG=.../auth/kubeconfig   (or KUBECONFIG_PATH)
 #   ./scripts/mco-recover-sno-master.sh
 #
 # Optional:
@@ -13,7 +13,8 @@
 #                           (even if the node reason text does not mention it).
 set -euo pipefail
 
-: "${KUBECONFIG:?Set KUBECONFIG}"
+KUBECONFIG="${KUBECONFIG:-${KUBECONFIG_PATH:-}}"
+: "${KUBECONFIG:?Set KUBECONFIG or KUBECONFIG_PATH}"
 
 NODE="${NODE:-master-0}"
 NS=openshift-machine-config-operator

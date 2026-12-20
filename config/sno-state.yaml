@@ -75,6 +75,7 @@ spec:
     - abi-master-0/openshift/sctp_module_mc.yaml
     - abi-master-0/openshift/set-powersave.yaml
     - abi-master-0/openshift/systemd-pstore-master.yaml
+    - abi-master-0/openshift/Network.yaml
   # Wait / retry / pacing policy (mirrors the CI workflow defaults;
   # zero = installer default / env override).
   policy:

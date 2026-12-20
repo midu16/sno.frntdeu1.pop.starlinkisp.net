@@ -37,7 +37,6 @@ metadata:
   labels:
     operators.coreos.com/rhods-operator.redhat-ods-operator: ""
 spec:
-  channel: stable
   installPlanApproval: Manual
   name: rhods-operator
   source: redhat-operators

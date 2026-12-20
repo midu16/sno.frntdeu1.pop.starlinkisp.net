@@ -9,13 +9,14 @@
 # CSV copies do not contend with LVMS/SR-IOV InstallPlan creation.
 #
 # Usage:
-#   export KUBECONFIG=/path/to/kubeconfig
+#   export KUBECONFIG=/path/to/kubeconfig   (or KUBECONFIG_PATH)
 #   ./scripts/apply-operator-install.sh
 #   ./scripts/apply-operator-install.sh --phase1-only
 #   ./scripts/apply-operator-install.sh --phase2-only
 set -euo pipefail
 
-: "${KUBECONFIG:?Set KUBECONFIG}"
+KUBECONFIG="${KUBECONFIG:-${KUBECONFIG_PATH:-}}"
+: "${KUBECONFIG:?Set KUBECONFIG or KUBECONFIG_PATH to your kubeconfig file path}"
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 DIR="${ROOT}/abi-master-0/extra-manifests/operator-install"

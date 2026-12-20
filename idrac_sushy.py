@@ -1561,20 +1561,30 @@ def cmd_deploy(args):
     )
     cd.invalidate()
     cd.refresh(force=False)
+    if not cd.inserted:
+        raise InstallerError(
+            "Virtual media is not inserted after insert_virtual_media — "
+            "cannot set one-time boot to VirtualCD. Check iDRAC virtual media status."
+        )
     print(f"  Inserted: {cd.inserted}  Image: {cd.image}")
     print(SEPARATOR)
 
     # 3 — Set one-time boot to VirtualCD
     print("Setting one-time boot to VirtualCD ...")
     oem = manager.get_oem_extension("Dell")
-    oem.set_virtual_boot_device(sushy.VIRTUAL_MEDIA_CD, persistent=False, manager=manager)
+    try:
+        oem.set_virtual_boot_device(sushy.VIRTUAL_MEDIA_CD, persistent=False, manager=manager)
+    except Exception as e:
+        raise InstallerError(
+            f"Failed to set one-time boot to VirtualCD via iDRAC OEM extension: {e}"
+        )
     print("  Boot device set via Dell OEM Redfish extension.")
     print(SEPARATOR)
 
     _timing_pause(
         "after boot order set (before ForceRestart)",
         "IDRAC_DEPLOY_BEFORE_RESTART_SEC",
-        0,
+        10,
     )
 
     # 4 — Boot the node. ForceRestart reboots an already-running system, but a

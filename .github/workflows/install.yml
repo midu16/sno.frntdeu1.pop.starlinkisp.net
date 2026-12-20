@@ -108,6 +108,7 @@ jobs:
       - name: Start node journal monitor (background)
         run: |
           chmod +x scripts/monitor-install-journal.sh
+          mkdir -p abi-install-diagnostics
           ./scripts/monitor-install-journal.sh "abi-install-diagnostics" &
           echo $! > abi-install-diagnostics/.monitor-journal-wf.pid
           echo "Journal monitor PID $(cat abi-install-diagnostics/.monitor-journal-wf.pid) started in background."

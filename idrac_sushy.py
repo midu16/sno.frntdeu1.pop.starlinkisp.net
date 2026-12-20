@@ -1567,7 +1567,7 @@ def cmd_deploy(args):
         system.reset_system(
             sushy.RESET_TYPE_FORCE_RESTART
             if system.power_state == sushy.SYSTEM_POWER_STATE_ON
-            else sushy.RESET_TYPE_FORCE_ON
+            else sushy.RESET_TYPE_ON
         )
     except sushy.exceptions.HTTPError as e:
         # iDRAC returns HTTP 409 "Server is already powered OFF" when a
@@ -1575,7 +1575,7 @@ def cmd_deploy(args):
         # confirm the node is (or can be) powered on via the poll below.
         if e.response is not None and getattr(e.response, "status_code", None) == 409:
             print("  Restart rejected (node off); will start via PowerOn poll.")
-            system.reset_system(sushy.RESET_TYPE_FORCE_ON)
+            system.reset_system(sushy.RESET_TYPE_ON)
         else:
             raise
     print("  Boot command sent.")

@@ -1278,6 +1278,29 @@ def cmd_prepare_configs(args):
     if not Path(registry_auth).exists():
         raise InstallerError(f"Registry auth not found: {registry_auth}")
 
+    # Guard: agent-config.yaml must NOT use 192.168.1.1 as DNS server.
+    # In this air-gapped environment 192.168.1.1 cannot resolve
+    # cluster-internal names (api.sno..., api-int.sno..., *.apps.sno...).
+    # The DNS server must be 192.168.1.22 (local dnsmasq) so the agent ISO
+    # can reach the rendezvous host / assisted-service API during install.
+    agent_cfg = src_dir / "agent-config.yaml"
+    if agent_cfg.exists():
+        agent_cfg_text = agent_cfg.read_text()
+        in_dns_resolver = False
+        for line in agent_cfg_text.splitlines():
+            stripped = line.strip()
+            if stripped.startswith("dns-resolver:"):
+                in_dns_resolver = True
+            elif in_dns_resolver and stripped and not stripped.startswith(" "):
+                in_dns_resolver = False
+            elif in_dns_resolver and "- 192.168.1.1" in stripped:
+                raise InstallerError(
+                    "agent-config.yaml dns-resolver.server is 192.168.1.1, which "
+                    "cannot resolve cluster-internal names in this air-gapped "
+                    "environment. Set it to 192.168.1.22 (local dnsmasq) instead, "
+                    "then rebuild the agent ISO (make build-iso)."
+                )
+
     if workdir.exists():
         print(f"Cleaning {workdir} ...")
         shutil.rmtree(workdir)

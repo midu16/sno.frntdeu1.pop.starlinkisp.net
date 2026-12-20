@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       ocp_version:
-        description: "OpenShift version to install (e.g. 5.0.0-ec.6, 4.22.0-ec.3, 4.18.6)"
-        required: true
-        default: "5.0.0-ec.6"
+        description: "OpenShift version to install (e.g. 5.0.0-ec.6, 4.22.0-ec.3, 4.18.6). If empty, reads version from config/sno-state.yaml."
+        required: false
+        default: ""
         type: string
       release_image:
         description: >
@@ -17,7 +17,7 @@ on:
         default: ""
         type: string
       install_wait_attempts:
-        description: "INSTALL_WAIT_ATTEMPTS — openshift-install retries per invocation (~90 min each)"
+        description: "INSTALL_WAIT_ATTEMPTS — openssl-install retries per invocation (~90 min each)"
         required: false
         default: "2"
         type: string
@@ -72,6 +72,8 @@ on:
         required: false
         default: "true"
         type: string
+  push:
+    branches: [main]
 
 defaults:
   run:
@@ -125,8 +127,17 @@ jobs:
           export API_READY_STABLE_POLLS="${{ inputs.api_ready_stable_polls }}"
           export API_READY_POLL_SEC="${API_READY_POLL_SEC:-15}"
           export RELEASE_IMAGE="${{ inputs.release_image }}"
+          # Resolve OCP version: use workflow input if provided, otherwise read
+          # version from config/sno-state.yaml
+          if [[ -z "${{ inputs.ocp_version }}" ]]; then
+            echo "OCP_VERSION not specified; reading from config/sno-state.yaml"
+            export OCP_VERSION=$(grep 'version:' config/sno-state.yaml | head -1 | cut -d: -f2- | tr -d ' "')
+          else
+            export OCP_VERSION="${{ inputs.ocp_version }}"
+          fi
+          echo "Using OCP_VERSION=$OCP_VERSION"
           make install \
-            OCP_VERSION="${{ inputs.ocp_version }}" \
+            OCP_VERSION="${OCP_VERSION}" \
             RELEASE_IMAGE="${{ inputs.release_image }}" \
             IDRAC_IP="192.168.1.228" \
             IDRAC_USER="root" \

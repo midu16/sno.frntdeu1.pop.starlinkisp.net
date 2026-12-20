@@ -1587,21 +1587,16 @@ def cmd_deploy(args):
         10,
     )
 
-    # 4 — Boot the node. ForceRestart reboots an already-running system, but a
-    # powered-off node needs a plain PowerOn (iDRAC returns Redfish 409
-    # "Server is already powered OFF" for ForceRestart while down).
+    # 4 — Force restart. Always use ForceRestart: the one-time boot device
+    # (VirtualCD) set above must be honoured on the very next boot. Using
+    # PowerOn instead of ForceRestart on some iDRAC firmware versions does not
+    # honour the one-time boot device, causing the node to boot from disk
+    # instead of the attached agent ISO.
+    print("Restarting server (ForceRestart) ...")
     system.invalidate()
     system.refresh(force=False)
-    if system.power_state == sushy.SYSTEM_POWER_STATE_ON:
-        print("Restarting server (ForceRestart) ...")
-    else:
-        print("Starting server (PowerOn) ...")
     try:
-        system.reset_system(
-            sushy.RESET_TYPE_FORCE_RESTART
-            if system.power_state == sushy.SYSTEM_POWER_STATE_ON
-            else sushy.RESET_TYPE_ON
-        )
+        system.reset_system(sushy.RESET_TYPE_FORCE_RESTART)
     except sushy.exceptions.HTTPError as e:
         # iDRAC returns HTTP 409 "Server is already powered OFF" when a
         # ForceRestart is issued to a node that is down; in that case just

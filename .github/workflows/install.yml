@@ -105,6 +105,13 @@ jobs:
       - name: Install Python dependencies
         run: make deps
 
+      - name: Start node journal monitor (background)
+        run: |
+          chmod +x scripts/monitor-install-journal.sh
+          ./scripts/monitor-install-journal.sh "abi-install-diagnostics" &
+          echo $! > abi-install-diagnostics/.monitor-journal-wf.pid
+          echo "Journal monitor PID $(cat abi-install-diagnostics/.monitor-journal-wf.pid) started in background."
+
       - name: Run SNO install
         id: install
         run: |
@@ -123,6 +130,16 @@ jobs:
             IDRAC_IP="192.168.1.228" \
             IDRAC_USER="root" \
             IDRAC_PW="${{ secrets.IDRAC_PW }}"
+
+      - name: Stop node journal monitor
+        if: always()
+        run: |
+          if [[ -f abi-install-diagnostics/.monitor-journal-wf.pid ]]; then
+            PID=$(cat abi-install-diagnostics/.monitor-journal-wf.pid)
+            kill "$PID" 2>/dev/null || true
+            wait "$PID" 2>/dev/null || true
+            echo "Journal monitor stopped."
+          fi
       - name: Collect install diagnostics (failure)
         if: failure()
         run: chmod +x scripts/collect_abi_install_diagnostics.sh && scripts/collect_abi_install_diagnostics.sh

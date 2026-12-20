@@ -26,7 +26,6 @@ metadata:
   name: openshift-cert-manager-operator
   namespace: openshift-cert-manager-operator
 spec:
-  channel: stable-v1
   installPlanApproval: Manual
   name: openshift-cert-manager-operator
   source: redhat-operators

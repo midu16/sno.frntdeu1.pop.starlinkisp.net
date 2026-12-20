@@ -24,7 +24,6 @@ metadata:
   name: topology-aware-lifecycle-manager
   namespace: openshift-topology-aware-lifecycle-manager
 spec:
-  channel: "4.22"
   installPlanApproval: Manual
   name: topology-aware-lifecycle-manager
   source: redhat-operators

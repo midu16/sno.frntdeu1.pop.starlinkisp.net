@@ -26,7 +26,6 @@ metadata:
   name: redhat-oadp-operator
   namespace: openshift-oadp
 spec:
-  channel: stable
   installPlanApproval: Manual
   name: redhat-oadp-operator
   source: redhat-operators

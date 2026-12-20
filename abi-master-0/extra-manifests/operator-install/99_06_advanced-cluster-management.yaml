@@ -26,7 +26,6 @@ metadata:
   name: advanced-cluster-management
   namespace: open-cluster-management
 spec:
-  channel: release-2.17
   installPlanApproval: Manual
   name: advanced-cluster-management
   source: redhat-operators

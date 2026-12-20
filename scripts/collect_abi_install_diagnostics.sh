@@ -66,6 +66,22 @@ if command -v ssh >/dev/null 2>&1; then
   } >"$OUT/node-via-webcache.txt" 2>&1
 fi
 
+# Node journalctl via webcache SSH — captures assisted-service / bootkube /
+# start-cluster-installation / install-status for SNO reboot diagnosis.
+if command -v ssh >/dev/null 2>&1; then
+  {
+    echo "=== ${REMOTE_USER}@${REMOTE_HOST} → core@${CLUSTER_IP} journalctl ==="
+    echo "(tail of install-relevant units, best-effort)"
+    ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10 \
+      "${REMOTE_USER}@${REMOTE_HOST}" \
+      "ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10 \
+        core@${CLUSTER_IP} \
+        'sudo journalctl -u assisted-service.service -u bootkube.service \
+         -u start-cluster-installation.service -u install-status.service \
+         --no-pager -n 200' 2>&1" 2>&1 || true
+  } >"$OUT/node-journalctl.txt" 2>&1
+fi
+
 # Grep installer log for API outage markers (SNO reboot signature)
 if [[ -f "${WORKDIR}/.openshift_install.log" ]]; then
   {

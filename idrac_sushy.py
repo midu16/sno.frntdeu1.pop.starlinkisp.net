@@ -1590,6 +1590,111 @@ def cmd_set_boot_hdd(args):
     print("Boot device set to HDD (one-time).")
 
 
+def set_persistent_boot_disk(system, persistent=True):
+    """Pin (or clear) the boot-source override so reboots use the hard disk.
+
+    The iDRAC boot order lists ``Optical.iDRACVirtual`` ahead of
+    ``HardDisk.List`` and the agent ISO stays mounted for the whole install,
+    so the installer's post-image-write reboot boots the live ISO again:
+    the assisted-service DB is wiped, a new cluster appears, and the install
+    restarts in an endless loop (runner polls a cluster id that no longer
+    exists -> 404 forever).  A persistent Redfish override to Hdd makes
+    those reboots boot the installed system instead.
+
+    ``cmd_deploy`` clears this override before applying its one-time
+    VirtualCD boot (so the ISO boot is unaffected), and
+    ``cmd_set_boot_disk_after_iso`` re-applies it once the ISO boot has been
+    confirmed — every install run therefore ends with boots pinned to disk.
+    """
+    if persistent:
+        data = {"Boot": {
+            "BootSourceOverrideEnabled": "Continuous",
+            "BootSourceOverrideTarget": "Hdd",
+        }}
+    else:
+        data = {"Boot": {"BootSourceOverrideEnabled": "Disabled"}}
+    system._conn.patch(system.path, data=data)
+    system.invalidate()
+    system.refresh(force=False)
+    boot = system.boot
+    enabled = str(getattr(boot, "enabled", "") or "")
+    target = str(getattr(boot, "target", "") or "")
+    if persistent and ("Continuous" not in enabled or "HDD" not in target.upper()):
+        raise InstallerError(
+            "Persistent boot override to hard disk was not applied "
+            f"(BootSourceOverrideEnabled={enabled!r}, target={target!r})"
+        )
+    return enabled, target
+
+
+def cmd_set_boot_disk_after_iso(args):
+    """Wait for the agent ISO to boot, eject it, then pin boots to disk.
+
+    Runs between ``cmd_deploy`` and ``cmd_wait_install``.  The deploy's
+    one-time VirtualCD override is only consumed once the node has booted
+    the ISO and the assisted-service answers on the rendezvous IP — which
+    is exactly when it is safe to detach the media: the live system runs
+    entirely from RAM, so with the CD gone every later reboot (image write
+    -> bootstrap -> installed system) falls through to the hard disk
+    instead of re-entering the ISO, wiping the assisted-service DB and
+    restarting the install in an endless loop.  The persistent Hdd
+    override is set as a second, independent guard for the same reboots.
+    """
+    workdir = _attr(args, "workdir")
+    node_ip = _rendezvous_ip_from_workdir(workdir) or _attr(args, "cluster_ip")
+    if not node_ip:
+        raise InstallerError("Cannot determine node IP to poll for the agent API")
+    port = os.environ.get("AGENT_API_PORT", "8090")
+    url = f"http://{node_ip}:{port}/api/assisted-install/v2/infra-envs"
+    wait_sec = int(os.environ.get("IDRAC_ISO_BOOT_WAIT_SEC", "900") or 0)
+    deadline = time.time() + max(wait_sec, 0)
+    # Never route the node's own IP through a proxy.
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    print(f"Waiting for agent API on node (ISO boot): {url}")
+    while True:
+        try:
+            with opener.open(url, timeout=10) as resp:
+                if getattr(resp, "status", 200) < 500:
+                    break
+        except urllib.error.HTTPError:
+            # Any HTTP answer (401/404) proves the service is up.
+            break
+        except Exception:
+            pass
+        if time.time() >= deadline:
+            raise InstallerError(
+                f"Node agent API did not answer within {wait_sec}s after deploy "
+                f"({url}) — ISO boot not confirmed, so the persistent boot "
+                "override was NOT set. Check that the one-time VirtualCD boot "
+                "was honoured (the node may have booted from disk instead)."
+            )
+        print("  agent API unreachable (node still POSTing / booting ISO) ...")
+        time.sleep(15)
+    print("  Agent API up — ISO boot confirmed (one-time CD override consumed).")
+    pw = resolve_password(args)
+    _, manager, system = connect(args.ip, args.user, pw)
+    # Detach the virtual media.  The iDRAC boot order lists
+    # Optical.iDRACVirtual ahead of HardDisk.List and the standard Redfish
+    # boot override is not reliably honoured by this iDRAC, so an attached
+    # CD wins every post-install reboot.  Ejecting is the only channel
+    # proven to make those reboots boot the installed disk.
+    try:
+        cd = require_cd(manager)
+        if cd.inserted:
+            cd.eject_media()
+            print("  Virtual media ejected — post-install reboots boot the disk.")
+        else:
+            print("  Virtual media already detached.")
+    except Exception as e:
+        print(f"  Eject skipped: {e}")
+    enabled, target = set_persistent_boot_disk(system, persistent=True)
+    print(
+        "Persistent boot override set to hard disk "
+        f"(enabled={enabled}, target={target}) — post-install reboots will "
+        "boot the installed system instead of the ISO."
+    )
+
+
 def cmd_restart(args):
     sushy = _get_sushy()
     pw = resolve_password(args)
@@ -1691,6 +1796,15 @@ def cmd_deploy(args):
 
     # 3 — Set one-time boot to VirtualCD
     print("Setting one-time boot to VirtualCD ...")
+    # Clear the persistent Hdd override left behind by the previous run so
+    # the one-time VirtualCD boot below is the effective next-boot device
+    # (best effort: if the OEM one-time boot overwrites the override field
+    # anyway, or there is none, this is a no-op).
+    try:
+        set_persistent_boot_disk(system, persistent=False)
+        print("  Cleared persistent boot override.")
+    except Exception as e:
+        print(f"  Persistent boot override clear skipped: {e}")
     oem = manager.get_oem_extension("Dell")
     try:
         oem.set_virtual_boot_device(sushy.VIRTUAL_MEDIA_CD, persistent=False, manager=manager)
@@ -1875,6 +1989,7 @@ def cmd_install(args):
         ("Copy ISO to webcache", cmd_copy_iso),
         ("Verify ISO signature on webcache", cmd_verify_iso),
         ("iDRAC deploy (eject -> insert -> boot -> restart -> wait)", cmd_deploy),
+        ("Eject ISO + pin boot to disk (after ISO boot)", cmd_set_boot_disk_after_iso),
         ("Wait for install-complete", cmd_wait_install_maybe_remediate),
     ]
     total = len(steps)

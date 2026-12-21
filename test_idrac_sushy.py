@@ -943,6 +943,122 @@ class TestIDRACSetBootHDD:
         )
 
 
+class TestPersistentBootDisk:
+    SYSTEM_PATH = "/redfish/v1/Systems/System.Embedded.1"
+
+    def test_set_persistent_boot_disk(self):
+        system = MagicMock()
+        system.path = self.SYSTEM_PATH
+        system.boot.enabled = "Continuous"
+        system.boot.target = "BootSource.HDD"
+        enabled, target = idrac_sushy.set_persistent_boot_disk(system, persistent=True)
+        system._conn.patch.assert_called_once_with(
+            self.SYSTEM_PATH,
+            data={"Boot": {"BootSourceOverrideEnabled": "Continuous",
+                           "BootSourceOverrideTarget": "Hdd"}},
+        )
+        assert "Continuous" in enabled
+        assert "HDD" in target
+
+    def test_clear_persistent_boot_disk(self):
+        system = MagicMock()
+        system.path = self.SYSTEM_PATH
+        idrac_sushy.set_persistent_boot_disk(system, persistent=False)
+        system._conn.patch.assert_called_once_with(
+            self.SYSTEM_PATH,
+            data={"Boot": {"BootSourceOverrideEnabled": "Disabled"}},
+        )
+
+    def test_persistent_boot_disk_verify_failure(self):
+        system = MagicMock()
+        system.path = self.SYSTEM_PATH
+        system.boot.enabled = "Once"  # read-back did not stick
+        system.boot.target = "BootSource.NONE"
+        with pytest.raises(idrac_sushy.InstallerError, match="not applied"):
+            idrac_sushy.set_persistent_boot_disk(system, persistent=True)
+
+
+class TestBootDiskAfterISO:
+    def _opener(self, status=200, side_effect=None):
+        resp = MagicMock()
+        resp.status = status
+        opener = MagicMock()
+        if side_effect is not None:
+            opener.open.side_effect = side_effect
+        else:
+            opener.open.return_value.__enter__.return_value = resp
+        return opener
+
+    def test_success_sets_override(self, default_args, monkeypatch):
+        monkeypatch.setenv("IDRAC_ISO_BOOT_WAIT_SEC", "5")
+        opener = self._opener()
+        system = MagicMock()
+        system.boot.enabled = "Continuous"
+        system.boot.target = "BootSource.HDD"
+        with patch.object(idrac_sushy.urllib.request, "build_opener", return_value=opener), \
+             patch.object(idrac_sushy, "connect",
+                          return_value=(MagicMock(), MagicMock(), system)):
+            idrac_sushy.cmd_set_boot_disk_after_iso(default_args)
+        system._conn.patch.assert_called_once()
+        data = system._conn.patch.call_args.kwargs["data"]
+        assert data == {"Boot": {"BootSourceOverrideEnabled": "Continuous",
+                                 "BootSourceOverrideTarget": "Hdd"}}
+
+    def test_agent_api_never_up_raises(self, default_args, monkeypatch):
+        monkeypatch.setenv("IDRAC_ISO_BOOT_WAIT_SEC", "0")
+        opener = self._opener(side_effect=OSError("connection refused"))
+        with patch.object(idrac_sushy.urllib.request, "build_opener", return_value=opener):
+            with pytest.raises(idrac_sushy.InstallerError, match="did not answer within"):
+                idrac_sushy.cmd_set_boot_disk_after_iso(default_args)
+
+    def test_http_error_counts_as_service_up(self, default_args, monkeypatch):
+        # urlopen raises HTTPError for 401/404 — that still proves the
+        # agent API answered, so the override must be applied.
+        monkeypatch.setenv("IDRAC_ISO_BOOT_WAIT_SEC", "5")
+        opener = self._opener(
+            side_effect=idrac_sushy.urllib.error.HTTPError(
+                "url", 401, "unauthorized", {}, None)
+        )
+        system = MagicMock()
+        system.boot.enabled = "Continuous"
+        system.boot.target = "BootSource.HDD"
+        with patch.object(idrac_sushy.urllib.request, "build_opener", return_value=opener), \
+             patch.object(idrac_sushy, "connect",
+                          return_value=(MagicMock(), MagicMock(), system)):
+            idrac_sushy.cmd_set_boot_disk_after_iso(default_args)
+        system._conn.patch.assert_called_once()
+
+    def test_ejects_media_when_inserted(self, default_args, monkeypatch):
+        monkeypatch.setenv("IDRAC_ISO_BOOT_WAIT_SEC", "5")
+        opener = self._opener()
+        system = MagicMock()
+        system.boot.enabled = "Continuous"
+        system.boot.target = "BootSource.HDD"
+        cd = MagicMock()
+        cd.inserted = True
+        with patch.object(idrac_sushy.urllib.request, "build_opener", return_value=opener), \
+             patch.object(idrac_sushy, "connect",
+                          return_value=(MagicMock(), MagicMock(), system)), \
+             patch.object(idrac_sushy, "require_cd", return_value=cd):
+            idrac_sushy.cmd_set_boot_disk_after_iso(default_args)
+        cd.eject_media.assert_called_once()
+
+    def test_skips_eject_when_media_absent(self, default_args, monkeypatch):
+        monkeypatch.setenv("IDRAC_ISO_BOOT_WAIT_SEC", "5")
+        opener = self._opener()
+        system = MagicMock()
+        system.boot.enabled = "Continuous"
+        system.boot.target = "BootSource.HDD"
+        cd = MagicMock()
+        cd.inserted = False
+        with patch.object(idrac_sushy.urllib.request, "build_opener", return_value=opener), \
+             patch.object(idrac_sushy, "connect",
+                          return_value=(MagicMock(), MagicMock(), system)), \
+             patch.object(idrac_sushy, "require_cd", return_value=cd):
+            idrac_sushy.cmd_set_boot_disk_after_iso(default_args)
+        cd.eject_media.assert_not_called()
+
+
 class TestIDRACRestart:
     def test_restart(self, mock_idrac, default_args):
         with patch.object(idrac_sushy, "_get_sushy", return_value=mock_idrac["sushy"]):
@@ -1089,10 +1205,11 @@ class TestInstall:
              patch.object(idrac_sushy, "cmd_copy_iso", make_spy("copy")), \
              patch.object(idrac_sushy, "cmd_verify_iso", make_spy("verify")), \
              patch.object(idrac_sushy, "cmd_deploy", make_spy("deploy")), \
+             patch.object(idrac_sushy, "cmd_set_boot_disk_after_iso", make_spy("bootdisk")), \
              patch.object(idrac_sushy, "cmd_wait_install_maybe_remediate", make_spy("wait")):
             idrac_sushy.cmd_install(default_args)
 
-        assert called == ["preflight", "ssh", "extract", "configs", "build", "copy", "verify", "deploy", "wait"]
+        assert called == ["preflight", "ssh", "extract", "configs", "build", "copy", "verify", "deploy", "bootdisk", "wait"]
 
     def test_install_sets_iso_url_from_remote_host(self, default_args):
         default_args.iso_url = None
@@ -1110,6 +1227,7 @@ class TestInstall:
              patch.object(idrac_sushy, "cmd_copy_iso", lambda a: None), \
              patch.object(idrac_sushy, "cmd_verify_iso", lambda a: None), \
              patch.object(idrac_sushy, "cmd_deploy", spy_deploy), \
+             patch.object(idrac_sushy, "cmd_set_boot_disk_after_iso", lambda a: None), \
              patch.object(idrac_sushy, "cmd_wait_install_maybe_remediate", lambda a: None):
             idrac_sushy.cmd_install(default_args)
 

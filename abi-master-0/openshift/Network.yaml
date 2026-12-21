@@ -5,6 +5,12 @@ kind: Network
 metadata:
   name: cluster
 spec:
+  # Both settings MUST live in this single manifest: the installer's CVO Ignore
+  # asset generator aborts on duplicate GVK ("multiple manifests for group
+  # operator.openshift.io kind Network"), which killed bootstrap.ign generation
+  # with HTTP 409 in run 50781571152. Two files with kind: Network/name: cluster
+  # cannot coexist in workdir/openshift.
+  disableNetworkDiagnostics: true
   defaultNetwork:
     ovnKubernetesConfig:
       mtu: 1400  # The cluster MTU must be set lower than machine network MTU. Optional features like encryption may require further lowering the MTU. See the documentation for details: https://docs.redhat.com/en/documentation/openshift_container_platform/latest/html/advanced_networking/changing-cluster-network-mtu

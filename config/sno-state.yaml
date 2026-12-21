@@ -70,7 +70,6 @@ spec:
     - abi-master-0/openshift/cgroupv2.yaml
     - abi-master-0/openshift/crio-capabilities-master.yaml
     - abi-master-0/openshift/crun.yaml
-    - abi-master-0/openshift/disable-cluster-network-check.yaml
     - abi-master-0/openshift/load-mpls-module.yaml
     - abi-master-0/openshift/sctp_module_mc.yaml
     - abi-master-0/openshift/set-powersave.yaml

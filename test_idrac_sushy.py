@@ -615,7 +615,7 @@ class TestVerifyISO:
 # ---------------------------------------------------------------------------
 
 class TestWaitInstall:
-    @patch.object(idrac_sushy, "run_cmd")
+    @patch.object(idrac_sushy, "_run_wait_for_install_complete", return_value=(0, False))
     def test_wait_calls_installer(self, mock_run, default_args, tmp_path):
         installer = tmp_path / "openshift-install"
         installer.touch()
@@ -629,7 +629,7 @@ class TestWaitInstall:
         assert mock_run.call_count == 1
 
     @patch.object(idrac_sushy, "wait_for_api_ready", return_value=True)
-    @patch.object(idrac_sushy, "run_cmd")
+    @patch.object(idrac_sushy, "_run_wait_for_install_complete")
     def test_wait_retries_on_failure(self, mock_run, mock_api, default_args, tmp_path):
         installer = tmp_path / "openshift-install"
         installer.touch()
@@ -641,10 +641,7 @@ class TestWaitInstall:
         default_args.installer = str(installer)
         default_args.workdir = str(workdir)
         default_args.install_wait_attempts = 2
-        mock_run.side_effect = [
-            subprocess.CalledProcessError(6, [str(installer)]),
-            None,
-        ]
+        mock_run.side_effect = [(6, False), (0, False)]
 
         with patch.object(idrac_sushy, "maybe_remediate_machine_config") as mock_mco:
             idrac_sushy.cmd_wait_install(default_args)
@@ -654,19 +651,87 @@ class TestWaitInstall:
         assert mock_api.call_count == 2
 
     @patch.object(idrac_sushy, "wait_for_api_ready", return_value=True)
-    @patch.object(idrac_sushy, "run_cmd")
+    @patch.object(idrac_sushy, "_run_wait_for_install_complete")
     def test_wait_raises_after_exhausting_attempts(self, mock_run, mock_api, default_args, tmp_path):
         installer = tmp_path / "openshift-install"
         installer.touch()
         default_args.installer = str(installer)
         default_args.workdir = str(tmp_path / "workdir")
         default_args.install_wait_attempts = 2
-        err = subprocess.CalledProcessError(6, [str(installer)])
-        mock_run.side_effect = [err, err]
+        mock_run.side_effect = [(6, False), (6, False)]
 
         with pytest.raises(subprocess.CalledProcessError):
             idrac_sushy.cmd_wait_install(default_args)
         assert mock_run.call_count == 2
+
+    @patch.object(idrac_sushy, "_run_wait_for_install_complete")
+    def test_wait_restarts_on_stale_cluster(self, mock_run, default_args, tmp_path):
+        # Cached cluster id 404s (node reboot wiped the service DB):
+        # restart wait-for without needing a kubeconfig; a fresh process
+        # re-resolves the cluster by infra-env id from the state file.
+        installer = tmp_path / "openshift-install"
+        installer.touch()
+        default_args.installer = str(installer)
+        default_args.workdir = str(tmp_path / "workdir")
+        default_args.install_wait_attempts = 2
+        mock_run.side_effect = [(-15, True), (0, False)]
+
+        idrac_sushy.cmd_wait_install(default_args)
+        assert mock_run.call_count == 2
+
+    @patch.object(idrac_sushy, "_run_wait_for_install_complete")
+    def test_wait_raises_after_stale_attempts_exhausted(self, mock_run, default_args, tmp_path):
+        installer = tmp_path / "openshift-install"
+        installer.touch()
+        default_args.installer = str(installer)
+        default_args.workdir = str(tmp_path / "workdir")
+        default_args.install_wait_attempts = 2
+        mock_run.side_effect = [(-15, True), (-15, True)]
+
+        with pytest.raises(subprocess.CalledProcessError):
+            idrac_sushy.cmd_wait_install(default_args)
+        assert mock_run.call_count == 2
+
+    def test_stale_cluster_404_count(self):
+        text = (
+            'time="x" level=info msg="Unable to retrieve cluster metadata from '
+            'Agent Rest API: [GET /v2/clusters/{cluster_id}][404] v2GetClusterNotFound"\n'
+            'time="x" level=info msg="Unable to retrieve cluster metadata from '
+            'Agent Rest API: [GET /v2/clusters/{cluster_id}][500] v2GetClusterInternalServerError"\n'
+            'time="x" level=info msg="something else [404]"\n'
+        )
+        assert idrac_sushy._stale_cluster_404_count(text) == 1
+        assert idrac_sushy._stale_cluster_404_count("") == 0
+
+    def test_run_wait_for_install_complete_kills_stale_cluster(self, tmp_path, monkeypatch):
+        # Fake wait-for process that never exits; its log grows with
+        # cluster-metadata 404s and the agent API answers -> watchdog must
+        # terminate it and report stale_cluster=True.
+        monkeypatch.setenv("INSTALL_WAIT_STALE_CLUSTER_404S", "2")
+        monkeypatch.setenv("INSTALL_WAIT_STALE_POLL_SEC", "1")
+        log = tmp_path / ".openshift_install.log"
+        log.write_text("")
+        written = []
+
+        def _poll():
+            if not written:  # first poll: log has grown with two 404 lines
+                written.append(True)
+                log.write_text(
+                    'msg="Unable to retrieve cluster metadata [GET /v2/clusters/x][404] v2GetClusterNotFound"\n'
+                    'msg="Unable to retrieve cluster metadata [GET /v2/clusters/x][404] v2GetClusterNotFound"\n'
+                )
+            return None
+
+        proc = MagicMock()
+        proc.poll.side_effect = _poll
+        proc.returncode = -15
+        with patch.object(idrac_sushy.subprocess, "Popen", return_value=proc), \
+             patch.object(idrac_sushy, "_agent_api_up", return_value=True):
+            rc, stale = idrac_sushy._run_wait_for_install_complete(
+                ["openshift-install", "agent", "wait-for"], str(tmp_path), MagicMock())
+        assert stale is True
+        assert rc == -15
+        proc.terminate.assert_called_once()
 
     def test_missing_installer_fails(self, default_args, tmp_path):
         default_args.installer = str(tmp_path / "nonexistent")

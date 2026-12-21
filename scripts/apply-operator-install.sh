@@ -17,6 +17,19 @@ set -euo pipefail
 
 KUBECONFIG="${KUBECONFIG:-${KUBECONFIG_PATH:-}}"
 : "${KUBECONFIG:?Set KUBECONFIG or KUBECONFIG_PATH to your kubeconfig file path}"
+# Export so child `oc` processes inherit it. A bare assignment only sets a
+# shell-local variable: `oc apply` then falls back to ~/.kube/config, which
+# on the runner is an empty stub (clusters/contexts/users: null), failing
+# every manifest with "Missing or incomplete configuration info".
+export KUBECONFIG
+if [[ ! -s "$KUBECONFIG" ]]; then
+  echo "Kubeconfig not found or empty: $KUBECONFIG" >&2
+  exit 1
+fi
+if ! oc --kubeconfig="$KUBECONFIG" config view --minify >/dev/null 2>&1; then
+  echo "Kubeconfig is incomplete/unusable: $KUBECONFIG" >&2
+  exit 1
+fi
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 DIR="${ROOT}/abi-master-0/extra-manifests/operator-install"
@@ -56,7 +69,7 @@ apply_file() {
   local f="$1"
   local attempt
   for attempt in 1 2 3 4 5; do
-    if oc apply -f "$f"; then
+    if oc --kubeconfig="$KUBECONFIG" apply -f "$f"; then
       return 0
     fi
     echo "Retry $attempt/5 for $f in $((attempt * 3))s ..." >&2

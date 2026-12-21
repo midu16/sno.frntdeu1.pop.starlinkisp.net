@@ -71,6 +71,27 @@ If a cycle is mid-install with the ISO still attached:
 3. The runner's stale cluster id 404s are harmless for the node: the
    wait retries and re-syncs once the cluster API at `:6443` answers.
 
+## Stale cluster id in the runner (defense in depth)
+
+The 404 loop has a second, runner-side half: `openshift-install agent
+wait-for install-complete` resolves the cluster id from the infra-env id
+in `.openshift_install_state.json` (the state file holds **only** the
+infra-env id — no cluster id), then caches the cluster id in memory for
+the life of the process. After a node reboot wipes the assisted-service
+DB, the cached id 404s forever (`Unable to retrieve cluster metadata ...
+[404] v2GetClusterNotFound`, every ~2s, only while the agent API is up)
+until the ~90m attempt expires — even though a fresh process would
+re-resolve the current cluster by infra-env id.
+
+`cmd_wait_install` therefore runs `wait-for` via
+`_run_wait_for_install_complete`, a watchdog that counts
+cluster-metadata 404s in `.openshift_install.log` (incrementally, from
+the attempt's starting offset). At `INSTALL_WAIT_STALE_CLUSTER_404S`
+(default 20) with the agent API reachable, it terminates the process
+and restarts it — a fresh process re-resolves the cluster by infra-env.
+This covers reboots the ISO eject cannot prevent (e.g. a manual reboot
+during the install). `INSTALL_WAIT_STALE_CLUSTER_404S=0` disables it.
+
 ## Verification
 
 - After the fix's reboot: `grep -o 'coreos.liveiso=[^ ]*' /proc/cmdline`

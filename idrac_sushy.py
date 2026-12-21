@@ -1865,6 +1865,97 @@ def cmd_deploy(args):
 # Wait for install-complete
 # ---------------------------------------------------------------------------
 
+def _stale_cluster_404_count(text: str) -> int:
+    """Count cached-cluster-id 404s in ``wait-for`` log text.
+
+    ``openshift-install agent wait-for install-complete`` resolves the
+    cluster id from the infra-env id stored in the state file, then
+    caches it in memory for the life of the process.  The state file
+    holds only the infra-env id — no cluster id — so after the node
+    reboots (fresh assisted-service DB, new cluster id) the process
+    404-loops on the dead id forever, while a fresh process would
+    re-resolve the current cluster by infra-env.  These log lines are
+    the only symptom, and they only appear when the agent API is up
+    (a down API produces connection errors instead).
+    """
+    return sum(
+        1 for line in text.splitlines()
+        if "Unable to retrieve cluster metadata" in line and "[404]" in line
+    )
+
+
+def _agent_api_up(workdir, args) -> bool:
+    """True if the node agent API answers on the rendezvous IP (any HTTP status)."""
+    node_ip = _rendezvous_ip_from_workdir(workdir) or _attr(args, "cluster_ip")
+    if not node_ip:
+        return False
+    port = os.environ.get("AGENT_API_PORT", "8090")
+    url = f"http://{node_ip}:{port}/api/assisted-install/v2/infra-envs"
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(url, timeout=10) as resp:
+            return getattr(resp, "status", 200) < 500
+    except urllib.error.HTTPError:
+        return True  # 401/404 still proves the service is up
+    except Exception:
+        return False
+
+
+def _run_wait_for_install_complete(cmd, workdir, args) -> tuple[int, bool]:
+    """Run one ``wait-for install-complete`` attempt, watching for stale-cluster 404s.
+
+    Returns ``(returncode, stale_cluster)``.  If the installer log shows
+    ``INSTALL_WAIT_STALE_CLUSTER_404S`` (default 20) cluster-metadata 404s
+    for the cached id *and* the agent API is reachable, the process is
+    polling a cluster that no longer exists (node reboot wiped the
+    assisted-service DB): terminate it so the caller can restart it —
+    a fresh process re-resolves the cluster by infra-env id.  Set
+    ``INSTALL_WAIT_STALE_CLUSTER_404S=0`` to disable the watchdog.
+    """
+    log_path = Path(workdir) / ".openshift_install.log"
+    threshold = _env_int("INSTALL_WAIT_STALE_CLUSTER_404S", 20, minimum=0)
+    poll_sec = max(1, _env_int("INSTALL_WAIT_STALE_POLL_SEC", 10, minimum=1))
+    try:
+        offset = log_path.stat().st_size
+    except OSError:
+        offset = 0
+    print(f"  > {' '.join(cmd)}")
+    proc = subprocess.Popen(cmd)
+    stale_count = 0
+    while True:
+        rc = proc.poll()
+        if rc is not None:
+            return rc, False
+        if threshold > 0:
+            try:
+                with log_path.open("rb") as fh:
+                    fh.seek(offset)
+                    chunk = fh.read()
+                offset = log_path.stat().st_size
+            except OSError:
+                chunk = b""
+            if chunk:
+                stale_count += _stale_cluster_404_count(
+                    chunk.decode("utf-8", errors="replace"))
+                if stale_count >= threshold and _agent_api_up(workdir, args):
+                    print(
+                        f"  Stale cluster id: {stale_count} cluster-metadata 404s "
+                        "while the agent API is up — the node likely rebooted "
+                        "and the assisted-service DB was recreated with a new "
+                        "cluster id. Restarting wait-for so it re-resolves "
+                        "the cluster by infra-env id ...",
+                        flush=True,
+                    )
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=15)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=15)
+                    return proc.returncode or -15, True
+        time.sleep(poll_sec)
+
+
 def cmd_wait_install(args):
     workdir = _attr(args, "workdir")
     installer = _attr(args, "installer")
@@ -1888,13 +1979,19 @@ def cmd_wait_install(args):
                 label="API (pre-retry)",
             )
         print(f"Waiting for install-complete (attempt {attempt}/{attempts}) ...")
-        try:
-            run_cmd(cmd)
+        rc, stale_cluster = _run_wait_for_install_complete(cmd, workdir, args)
+        if rc == 0 and not stale_cluster:
             print("Installation complete!")
             return
-        except CalledProcessError as e:
-            if attempt >= attempts:
-                raise
+        if attempt >= attempts:
+            raise subprocess.CalledProcessError(rc or 1, cmd)
+        if stale_cluster:
+            print(
+                "Install wait restarted after stale-cluster detection; "
+                "next attempt re-resolves the cluster by infra-env id.",
+                flush=True,
+            )
+        else:
             outage = _install_log_suggests_api_outage(workdir)
             if outage:
                 print(
@@ -1904,19 +2001,19 @@ def cmd_wait_install(args):
                     "API recovery before retry ...",
                     flush=True,
                 )
-            if kubeconfig.is_file():
-                wait_for_api_ready(
-                    kubeconfig,
-                    workdir=workdir,
-                    args=args,
-                    label="API (post-failure)",
-                )
-                maybe_remediate_machine_config(kubeconfig, args)
             print(
-                f"Install wait exited {e.returncode} (openshift-install allows ~90m per attempt). "
+                f"Install wait exited {rc} (openshift-install allows ~90m per attempt). "
                 "Cluster may still be reconciling MachineConfig; retrying ...",
                 flush=True,
             )
+        if kubeconfig.is_file():
+            wait_for_api_ready(
+                kubeconfig,
+                workdir=workdir,
+                args=args,
+                label="API (post-failure)",
+            )
+            maybe_remediate_machine_config(kubeconfig, args)
 
 
 def cmd_remediate_mco(args):

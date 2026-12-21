@@ -103,7 +103,7 @@ spec:
               subPath: minio
           terminationMessagePolicy: File
           image: >-
-            quay.io/minio/minio:latest
+            192.168.1.22:5000/minio/minio:RELEASE.2025-09-07T16-13-09Z
           args:
             - server
             - /data

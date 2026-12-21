@@ -1710,7 +1710,19 @@ def cmd_set_boot_disk_after_iso(args):
     deadline = time.time() + max(wait_sec, 0)
     # Never route the node's own IP through a proxy.
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    print(f"Waiting for agent API on node (ISO boot): {url}")
+
+    # --- STABILIZATION WAIT ---
+    # After cmd_deploy completes and the node reboots from the one-time
+    # VirtualCD boot, the node needs additional time to finish booting
+    # the ISO, initialize the network stack, and register with the
+    # assisted-service.  Without this wait the agent API poll may start
+    # before the node is ready, causing a false "ISO boot not confirmed"
+    # error.  The default stabilization wait is 60s, adjustable via
+    # IDRAC_ISO_BOOT_STABILIZE_SEC; set to 0 to disable (not recommended).
+    stabilize_sec = int(os.environ.get("IDRAC_ISO_BOOT_STABILIZE_SEC", "60") or 0)
+    print(f"Waiting for node to finish ISO boot stabilization ({stabilize_sec}s) ...")
+    time.sleep(stabilize_sec)
+    print("  Stabilization complete — proceeding to agent API poll.")
     while True:
         try:
             with opener.open(url, timeout=10) as resp:

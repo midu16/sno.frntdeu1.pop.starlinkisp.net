@@ -12,8 +12,9 @@ Subcommands:
   ensure-ssh-key     Generate SSH key if missing, copy to webcache host
   extract-installer  Extract openshift-install from OCP release image
   prepare-configs    Prepare workdir with templated install-config + agent-config
-  build-iso          Build agent ISO via openshift-install
-  copy-iso           SCP agent ISO to the webcache host
+  build-iso          Build agent ISO via openshift-install (SHA-256 sidecar)
+  copy-iso           SCP agent ISO + SHA-256 sidecar to webcache host, verify remotely
+  verify-iso         Verify webcache ISO SHA-256 against build-time sidecar (pre-iDRAC gate)
   status             Show iDRAC system model, power state, virtual media
   eject              Eject virtual media from VirtualCD slot
   insert             Insert an ISO via HTTP URL into VirtualCD slot
@@ -37,6 +38,7 @@ produce "no route to host" / "connection refused" do not immediately burn anothe
 import argparse
 import base64
 import getpass
+import hashlib
 import json
 import os
 import re
@@ -61,8 +63,8 @@ DEFAULTS = {
     "ocp_version": "5.0.0-ec.6",
     "idrac_ip": "192.168.1.228",
     "idrac_user": "root",
-    "remote_user": "rock",
-    "remote_host": "192.168.1.21",
+    "remote_user": "midu",
+    "remote_host": "192.168.1.22",
     "remote_path": "/apps/webcache/OSs/",
     # SNO node / rendezvous IP — used for API readiness probes when kubeconfig is absent
     "cluster_ip": "192.168.1.133",
@@ -1121,6 +1123,17 @@ def cmd_preflight(args):
 # SSH key
 # ---------------------------------------------------------------------------
 
+def _probe_passwordless_ssh(remote_user: str, remote_host: str) -> bool:
+    """True when BatchMode SSH to the webcache host already works (key installed)."""
+    result = subprocess.run(
+        ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
+         "-o", "StrictHostKeyChecking=accept-new",
+         f"{remote_user}@{remote_host}", "true"],
+        capture_output=True, text=True,
+    )
+    return result.returncode == 0
+
+
 def cmd_ensure_ssh_key(args):
     ssh_pub = Path(_attr(args, "ssh_key"))
     ssh_priv = ssh_pub.parent / ssh_pub.stem
@@ -1134,13 +1147,36 @@ def cmd_ensure_ssh_key(args):
 
     remote_user = _attr(args, "remote_user")
     remote_host = _attr(args, "remote_host")
-    pw = resolve_password(args)
-    print(f"Copying SSH key to {remote_user}@{remote_host} ...")
-    run_cmd([
-        "sshpass", "-p", pw, "ssh-copy-id", "-i", str(ssh_pub),
-        "-o", "StrictHostKeyChecking=no", f"{remote_user}@{remote_host}",
-    ])
-    print("  SSH key copied.")
+    # Passwordless-first: when the runner (e.g. rock@192.168.1.21) already has
+    # a key accepted on the webcache host (midu@192.168.1.22), there is
+    # nothing to do. Only fall back to ssh-copy-id / sshpass (WEBCACHE_PW,
+    # never the iDRAC password) for first-time exchange. Keys live in
+    # authorized_keys, so this survives reboot of both hosts.
+    if _probe_passwordless_ssh(remote_user, remote_host):
+        print(f"  Passwordless SSH to {remote_user}@{remote_host} already works.")
+    else:
+        pw = os.environ.get("WEBCACHE_PW", "")
+        print(f"Copying SSH key to {remote_user}@{remote_host} ...")
+        try:
+            if pw and check_command("sshpass"):
+                run_cmd([
+                    "sshpass", "-p", pw, "ssh-copy-id", "-i", str(ssh_pub),
+                    "-o", "StrictHostKeyChecking=accept-new",
+                    f"{remote_user}@{remote_host}",
+                ])
+            else:
+                run_cmd([
+                    "ssh-copy-id", "-i", str(ssh_pub),
+                    "-o", "StrictHostKeyChecking=accept-new",
+                    "-o", "BatchMode=yes", f"{remote_user}@{remote_host}",
+                ])
+        except Exception:
+            raise InstallerError(
+                f"SSH key exchange to {remote_user}@{remote_host} failed. "
+                "Install the public key manually (ssh-copy-id) or set "
+                "WEBCACHE_PW, then re-run ensure-ssh-key."
+            ) from None
+        print("  SSH key copied.")
 
     # Reinstalls rotate the SNO host key; drop stale known_hosts entries so
     # post-failure diagnostics (SSH from webcache → node) keep working.
@@ -1326,6 +1362,66 @@ def cmd_prepare_configs(args):
 # Build ISO
 # ---------------------------------------------------------------------------
 
+def _sha256_file(path: Path) -> str:
+    """Streaming SHA-256 of a (potentially ~850 MB) ISO."""
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _iso_sidecar_path(workdir: Path) -> Path:
+    return workdir / ".agent-iso.sha256"
+
+
+def _write_iso_sidecar(workdir: Path, iso_path: Path, digest: str) -> None:
+    # sha256sum -c format: "<hash>  <basename>"
+    _iso_sidecar_path(workdir).write_text(f"{digest}  {iso_path.name}\n", encoding="utf-8")
+
+
+def _remote_verify_iso(args) -> None:
+    """Verify the webcache copy against the build-time SHA-256 sidecar.
+
+    This is the pre-iDRAC integrity gate: a truncated/corrupt SCP must
+    abort the install before the VirtualCD mounts the ISO. The ISO has
+    no upstream cryptographic signature, so the build-time digest is
+    the signature of record.
+    """
+    remote_user = _attr(args, "remote_user")
+    remote_host = _attr(args, "remote_host")
+    remote_path = _attr(args, "remote_path")
+    result = subprocess.run(
+        ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
+         "-o", "StrictHostKeyChecking=accept-new",
+         f"{remote_user}@{remote_host}",
+         f"cd {remote_path} && sha256sum -c agent.x86_64.iso.sha256"],
+        capture_output=True, text=True,
+    )
+    if result.returncode != 0:
+        raise InstallerError(
+            f"ISO signature verification failed on {remote_user}@{remote_host}: "
+            f"{result.stdout.strip()} {result.stderr.strip()}"
+        )
+    print(f"  ISO signature OK on {remote_user}@{remote_host}: {result.stdout.strip()}")
+
+
+def cmd_verify_iso(args):
+    """Standalone verify-iso: build-time digest vs webcache copy (pre-iDRAC gate)."""
+    workdir = Path(_attr(args, "workdir"))
+    iso_path = workdir / "agent.x86_64.iso"
+    if not iso_path.exists():
+        raise InstallerError(f"ISO not found: {iso_path}")
+    sidecar = _iso_sidecar_path(workdir)
+    if sidecar.exists():
+        expected = sidecar.read_text(encoding="utf-8").split()[0]
+    else:
+        expected = _sha256_file(iso_path)
+    print(f"Local ISO SHA-256: {expected}")
+    _remote_verify_iso(args)
+    print("ISO signature verified on webcache host.")
+
+
 def cmd_build_iso(args):
     workdir = _attr(args, "workdir")
     installer = _attr(args, "installer")
@@ -1341,7 +1437,10 @@ def cmd_build_iso(args):
     iso_path = Path(workdir) / "agent.x86_64.iso"
     if iso_path.exists():
         size_mb = iso_path.stat().st_size / (1024 * 1024)
+        digest = _sha256_file(iso_path)
+        _write_iso_sidecar(Path(workdir), iso_path, digest)
         print(f"  ISO created: {iso_path} ({size_mb:.1f} MB)")
+        print(f"  ISO SHA-256: {digest}")
     else:
         raise InstallerError(f"ISO not found after build: {iso_path}")
 
@@ -1360,10 +1459,18 @@ def cmd_copy_iso(args):
     if not iso_path.exists():
         raise InstallerError(f"ISO not found: {iso_path}")
 
+    sidecar = _iso_sidecar_path(workdir)
+    if not sidecar.exists():
+        _write_iso_sidecar(workdir, iso_path, _sha256_file(iso_path))
+
     dest = f"{remote_user}@{remote_host}:{remote_path}"
     print(f"Copying {iso_path} -> {dest} ...")
     run_cmd(["scp", str(iso_path), dest])
+    run_cmd(["scp", str(sidecar), f"{dest}agent.x86_64.iso.sha256"])
     print("  ISO copied.")
+
+    # Pre-iDRAC integrity gate: verify the webcache copy before deploy mounts it.
+    _remote_verify_iso(args)
 
     _timing_pause("post-SCP filesystem / HTTP export settle", "POST_COPY_ISO_SLEEP_SEC", 0)
 
@@ -1752,6 +1859,7 @@ def cmd_install(args):
         ("Prepare configurations", cmd_prepare_configs),
         ("Build agent ISO", cmd_build_iso),
         ("Copy ISO to webcache", cmd_copy_iso),
+        ("Verify ISO signature on webcache", cmd_verify_iso),
         ("iDRAC deploy (eject -> insert -> boot -> restart -> wait)", cmd_deploy),
         ("Wait for install-complete", cmd_wait_install_maybe_remediate),
     ]
@@ -1831,8 +1939,13 @@ def build_parser():
     sub.add_parser("ensure-ssh-key", help="Generate SSH key and copy to webcache host")
     sub.add_parser("extract-installer", help="Extract openshift-install from OCP release")
     sub.add_parser("prepare-configs", help="Prepare workdir with templated configs")
-    sub.add_parser("build-iso", help="Build agent ISO")
-    sub.add_parser("copy-iso", help="Copy ISO to webcache host via SCP")
+    sub.add_parser("build-iso", help="Build agent ISO (writes SHA-256 sidecar)")
+    sub.add_parser(
+        "copy-iso",
+        help="Copy ISO + SHA-256 sidecar to webcache host via SCP, verify remotely")
+    sub.add_parser(
+        "verify-iso",
+        help="Verify webcache ISO SHA-256 against build-time sidecar (pre-iDRAC gate)")
 
     sub.add_parser("status", help="Show iDRAC system status and virtual media")
     sub.add_parser("eject", help="Eject virtual media from VirtualCD slot")
@@ -1967,6 +2080,7 @@ DISPATCH = {
     "prepare-configs": cmd_prepare_configs,
     "build-iso": cmd_build_iso,
     "copy-iso": cmd_copy_iso,
+    "verify-iso": cmd_verify_iso,
     "status": cmd_status,
     "eject": cmd_eject,
     "insert": cmd_insert,

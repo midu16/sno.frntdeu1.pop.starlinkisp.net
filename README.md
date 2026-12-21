@@ -21,7 +21,8 @@ This repository automates the deployment of an **air-gapped Single Node OpenShif
 
 - **Target hardware**: Dell PowerEdge R630 (iDRAC for out-of-band management).
 - **Deployment**: Air-gapped SNO via the agent-based installer; ISO is built locally, served over HTTP to the BMC, and the node boots from virtual CD.
-- **Automation**: A single Python CLI (`idrac_sushy.py`) drives the full flow: preflight, config templating, ISO build, SCP to webcache host, iDRAC virtual media and boot, and `wait-for install-complete`. iDRAC is accessed via Redfish using the [sushy](https://github.com/openstack/sushy) and [sushy-oem-idrac](https://github.com/openstack/sushy-oem-idrac) libraries.
+- **Webcache**: lives on `192.168.1.22:8080` (user `midu`, path `/apps/webcache/OSs/`), configured in `config/sno-state.yaml`. The workflow agent builds the ISO on `192.168.1.21` and pushes it to `.22` over passwordless SSH. NTP stays on `192.168.1.21` (`abi-master-0/agent-config.yaml`) — only the webcache moved.
+- **Automation**: A single Python CLI (`idrac_sushy.py`) drives the full flow: preflight, config templating, ISO build, SCP to webcache host, SHA-256 signature verification of the webcache copy (pre-iDRAC gate), iDRAC virtual media and boot, and `wait-for install-complete`. iDRAC is accessed via Redfish using the [sushy](https://github.com/openstack/sushy) and [sushy-oem-idrac](https://github.com/openstack/sushy-oem-idrac) libraries.
 
 ## Repository structure
 
@@ -47,6 +48,7 @@ This repository automates the deployment of an **air-gapped Single Node OpenShif
 - **sshpass** — for non-interactive SSH key copy to the webcache host; installed by preflight when possible.
 - **openssl** — for optional decryption of `idrac_pw.enc`.
 - **iDRAC credentials** — set `IDRAC_PW` (and optionally `IDRAC_IP`, `IDRAC_USER`) or use an encrypted password file.
+- **Webcache host** — `192.168.1.22` must expose the ISO over HTTP on port **8080** at `/apps/webcache/OSs/` (e.g. an nginx/apache/python http.server unit **enabled at boot** so the URL survives reboots). The runner's public key must be in `midu@192.168.1.22:~/.ssh/authorized_keys` (done by `make ssh-key`, which also survives reboots). Optional `WEBCACHE_PW` secret/env only for that first-time key exchange — never the iDRAC password.
 
 Python dependencies (sushy, sushy-oem-idrac, pytest, flake8) are installed by `make deps`, which creates a `.venv` and installs into it to avoid system Python conflicts (e.g. externally-managed-environment on Debian/Ubuntu).
 
@@ -83,7 +85,7 @@ make install OCP_VERSION=4.19.23
 make install RELEASE_IMAGE=quay.io/openshift-release-dev/ocp-release:5.0.0-ec.6-x86_64
 ```
 
-The install workflow: preflight → ensure SSH key → extract `openshift-install` → prepare configs → build agent ISO → copy ISO to webcache host → iDRAC deploy (eject, insert, set boot to VirtualCD, restart, wait for power on) → wait for install-complete (with **API readiness gates** between retries so SNO MachineConfig reboots that produce `no route to host` / `connection refused` do not immediately burn another ~40m wait-for window — env `API_READY_WAIT_SEC` / `API_READY_SETTLE_SEC`; and optional **remediation**: if those waits exhaust but `workdir/auth/kubeconfig` exists, more `wait-for install-complete` rounds — env `REMEDIATION_INSTALL_WAIT_ATTEMPTS`, default `0` offline; the GitHub workflow defaults it to `3`).
+The install workflow: preflight → ensure SSH key (passwordless `.21` → `.22`) → extract `openshift-install` → prepare configs → build agent ISO → copy ISO to webcache host → **verify ISO signature on webcache** → iDRAC deploy (eject, insert, set boot to VirtualCD, restart, wait for power on) → wait for install-complete (with **API readiness gates** between retries so SNO MachineConfig reboots that produce `no route to host` / `connection refused` do not immediately burn another ~40m wait-for window — env `API_READY_WAIT_SEC` / `API_READY_SETTLE_SEC`; and optional **remediation**: if those waits exhaust but `workdir/auth/kubeconfig` exists, more `wait-for install-complete` rounds — env `REMEDIATION_INSTALL_WAIT_ATTEMPTS`, default `0` offline; the GitHub workflow defaults it to `3`).
 
 ## Configuration
 
@@ -98,13 +100,14 @@ Default environment values (node IP, webcache host, ISO URL, NIC, disk) are defi
 | Step | Make target | Description |
 |------|-------------|-------------|
 | 1 | `make preflight` | Check/install sushy, nmstatectl, sshpass, oc, openssl. |
-| 2 | `make ssh-key` | Generate SSH key if missing; copy to webcache host. |
+| 2 | `make ssh-key` | Generate SSH key if missing; copy to webcache host (`.21` → `.22`, BatchMode probe first, `WEBCACHE_PW` only for first-time exchange — key lives in `authorized_keys`, survives reboot). |
 | 3 | `make extract-installer` | Extract `openshift-install` from OCP release. |
 | 4 | `make prepare-configs` | Prepare `workdir` with templated configs. |
-| 5 | `make build-iso` | Build agent ISO. |
-| 6 | `make copy-iso` | SCP ISO to webcache host. |
-| 7 | `make deploy ISO_URL=...` | iDRAC: eject → insert → set-boot-cd → restart → wait-power-on. |
-| 8 | `make wait-install` | Run `openshift-install agent wait-for install-complete`. |
+| 5 | `make build-iso` | Build agent ISO (writes `.agent-iso.sha256` sidecar). |
+| 6 | `make copy-iso` | SCP ISO + SHA-256 sidecar to webcache host `.22`, verify remotely. |
+| 7 | `make verify-iso` | Re-hash the ISO on `.22` against the build-time sidecar — **pre-iDRAC gate**, aborts before the iDRAC mounts an unverified ISO. |
+| 8 | `make deploy ISO_URL=...` | iDRAC: eject → insert → set-boot-cd → restart → wait-power-on. |
+| 9 | `make wait-install` | Run `openshift-install agent wait-for install-complete`. |
 
 Individual iDRAC operations: `make status`, `make eject`, `make set-boot-cd`, `make set-boot-hdd`, `make restart`, `make power-on`, `make power-off`, `make wait-power-on`.
 
@@ -144,7 +147,7 @@ make lint          # flake8 on idrac_sushy.py and test_idrac_sushy.py
 
 ## CI/CD
 
-The workflow [.github/workflows/install.yml](./.github/workflows/install.yml) provides a manual trigger (`workflow_dispatch`) to run a full SNO install on a self-hosted runner. It uses secrets for `IDRAC_PW` and workflow inputs for the OpenShift version, primary `INSTALL_WAIT_ATTEMPTS`, post-failure **`REMEDIATION_INSTALL_WAIT_ATTEMPTS`**, and **ISO/iDRAC pacing** (defaults: **120s** post-`scp`, **120s** after Virtual CD insert, **30s** after boot-order before `ForceRestart`, **45s** after restart; optional **HTTP range probe** of the ISO URL). On install failure it uploads **`abi-install-diagnostics`**. The job checks out the repo, runs `make deps`, then `make install` with `PATH` including `.venv/bin`. After the cluster is up it applies **critical** `operator-install` manifests (LVMS/SR-IOV first), validates cluster operators, runs `scripts/apply_operator_config.py` (waits for InstallPlans before approval), applies remaining operators (GitOps/RHOAI/SNR/MinIO) with `--approve-only`, and applies `node-exporter-zoneinfo`.
+The workflow [.github/workflows/install.yml](./.github/workflows/install.yml) provides a manual trigger (`workflow_dispatch`) to run a full SNO install on a self-hosted runner. It uses secrets for `IDRAC_PW` (and optionally `WEBCACHE_PW` for the first-time `.21` → `.22` key exchange) and workflow inputs for the OpenShift version, primary `INSTALL_WAIT_ATTEMPTS`, post-failure **`REMEDIATION_INSTALL_WAIT_ATTEMPTS`**, and **ISO/iDRAC pacing** (defaults: **120s** post-`scp`, **120s** after Virtual CD insert, **30s** after boot-order before `ForceRestart`, **45s** after restart; optional **HTTP range probe** of the ISO URL). `make install` enforces the **ISO signature gate** (`copy-iso` → `verify-iso` → `deploy`) so a truncated/corrupt webcache copy never reaches the iDRAC VirtualCD. The standalone workflow [.github/workflows/verify-iso.yml](./.github/workflows/verify-iso.yml) (`workflow_dispatch`) re-runs that gate on demand against `config/sno-state.yaml`. On install failure it uploads **`abi-install-diagnostics`**. The job checks out the repo, runs `make deps`, then `make install` with `PATH` including `.venv/bin`. After the cluster is up it applies **critical** `operator-install` manifests (LVMS/SR-IOV first), validates cluster operators, runs `scripts/apply_operator_config.py` (waits for InstallPlans before approval), applies remaining operators (GitOps/RHOAI/SNR/MinIO) with `--approve-only`, and applies `node-exporter-zoneinfo`.
 
 ## Use cases
 

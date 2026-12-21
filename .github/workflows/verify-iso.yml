@@ -1,0 +1,41 @@
+name: Verify agent ISO signature on webcache
+
+# Pre-iDRAC gate, runnable on demand (the install workflow also enforces it
+# inside `make install` between copy-iso and iDRAC deploy). Re-hashes the
+# ISO on the webcache host (192.168.1.22:8080) and compares it against the
+# build-time SHA-256 sidecar from the workflow agent (.21). Fails if the
+# webcache copy is missing, truncated, or differs — never mount an
+# unverified ISO on the iDRAC.
+#
+# Runs on the self-hosted runner (.21), which holds workdir/ + the runner
+# SSH key. Passwordless .21 -> .22 key exchange is done by
+# `make ssh-key` (idrac_sushy.py ensure-ssh-key, BatchMode probe first).
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify-iso:
+    runs-on: self-hosted
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install Python dependencies
+        run: make deps
+
+      - name: Ensure passwordless SSH to webcache (.21 -> .22)
+        # WEBCACHE_PW (never the iDRAC password) is only needed for the
+        # first-time key exchange; after that the BatchMode probe skips it.
+        run: make ssh-key WEBCACHE_PW="${{ secrets.WEBCACHE_PW }}"
+
+      - name: Verify ISO SHA-256 on webcache (.22) against build-time sidecar
+        run: |
+          make verify-iso
+          # Defence in depth: BMC range probe against the same URL.
+          ISO_URL="$(grep -E '^\s*isoURL:' config/sno-state.yaml | awk '{print $2}')"
+          echo "HTTP range probe: $ISO_URL"
+          curl -sf -r 0-0 -o /dev/null -w 'HTTP %{http_code}\n' "$ISO_URL"

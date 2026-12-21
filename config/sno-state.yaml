@@ -47,11 +47,11 @@ spec:
     passwordEnv: IDRAC_PW
   webcache:
     # ISO HTTP origin + SFTP target
-    user: rock
-    host: 192.168.1.21
+    user: midu
+    host: 192.168.1.22
     remotePath: /apps/webcache/OSs/
     # URL the iDRAC VirtualCD mounts (must end in .iso)
-    isoURL: http://192.168.1.21:8080/OSs/agent.x86_64.iso
+    isoURL: http://192.168.1.22:8080/OSs/agent.x86_64.iso
   installer:
     workDir: ./workdir
     srcDir: ./abi-master-0

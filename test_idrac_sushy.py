@@ -37,13 +37,13 @@ def default_args():
         installer="./openshift-install",
         ocp_version="5.0.0-ec.6",
         release_image=None,
-        remote_user="rock",
-        remote_host="192.168.1.21",
+        remote_user="midu",
+        remote_host="192.168.1.22",
         remote_path="/apps/webcache/OSs/",
         cluster_ip="192.168.1.133",
         ssh_key=str(Path.home() / ".ssh" / "id_ed25519.pub"),
         registry_auth=str(Path.home() / ".docker" / "config.json"),
-        iso_url="http://192.168.1.21:8080/OSs/agent.x86_64.iso",
+        iso_url="http://192.168.1.22:8080/OSs/agent.x86_64.iso",
         attempts=30,
         interval=10,
         command="status",
@@ -130,6 +130,19 @@ def mock_idrac(mock_sushy):
     cd_device.media_types = [mock_sushy.VIRTUAL_MEDIA_CD]
     cd_device.inserted = False
     cd_device.image = None
+
+    # Model real iDRAC behaviour: insert/eject flip the Redfish Inserted flag
+    # that cmd_deploy checks before setting the one-time VirtualCD boot.
+    def _insert(url):
+        cd_device.inserted = True
+        cd_device.image = url
+
+    def _eject(*_a, **_k):
+        cd_device.inserted = False
+        cd_device.image = None
+
+    cd_device.insert_media.side_effect = _insert
+    cd_device.eject_media.side_effect = _eject
 
     oem = MagicMock()
 
@@ -261,24 +274,57 @@ class TestPreflight:
 class TestEnsureSSHKey:
     @patch.object(idrac_sushy, "_forget_remote_ssh_host_key")
     @patch.object(idrac_sushy, "_forget_ssh_host_key")
+    @patch.object(idrac_sushy, "_probe_passwordless_ssh", return_value=True)
     @patch.object(idrac_sushy, "run_cmd")
-    def test_key_exists_copies(self, mock_run, mock_forget_local, mock_forget_remote, default_args, ssh_key_file):
+    def test_key_exists_passwordless_ok(self, mock_run, mock_probe, mock_forget_local, mock_forget_remote, default_args, ssh_key_file):
+        # Passwordless .21 -> .22 already works: no ssh-copy-id needed.
         default_args.ssh_key = str(ssh_key_file)
         idrac_sushy.cmd_ensure_ssh_key(default_args)
-        assert mock_run.call_count == 1
-        sshpass_call = mock_run.call_args[0][0]
-        assert "sshpass" in sshpass_call
-        assert "ssh-copy-id" in sshpass_call
+        mock_run.assert_not_called()
+        mock_probe.assert_called_once_with("midu", "192.168.1.22")
         mock_forget_local.assert_called_once_with("192.168.1.133")
         mock_forget_remote.assert_called_once()
 
     @patch.object(idrac_sushy, "_forget_remote_ssh_host_key")
     @patch.object(idrac_sushy, "_forget_ssh_host_key")
+    @patch.object(idrac_sushy, "_probe_passwordless_ssh", return_value=False)
     @patch.object(idrac_sushy, "run_cmd")
-    def test_key_missing_generates_and_copies(self, mock_run, mock_forget_local, mock_forget_remote, default_args, tmp_path):
+    def test_key_exists_copies(self, mock_run, mock_probe, mock_forget_local, mock_forget_remote, default_args, ssh_key_file):
+        # Probe fails (first-time exchange): falls back to ssh-copy-id.
+        default_args.ssh_key = str(ssh_key_file)
+        with patch.dict(os.environ, {"WEBCACHE_PW": ""}, clear=False):
+            idrac_sushy.cmd_ensure_ssh_key(default_args)
+        assert mock_run.call_count == 1
+        copy_call = mock_run.call_args[0][0]
+        assert "ssh-copy-id" in copy_call
+        assert "midu@192.168.1.22" in copy_call
+        mock_forget_local.assert_called_once_with("192.168.1.133")
+        mock_forget_remote.assert_called_once()
+
+    @patch.object(idrac_sushy, "check_command", return_value=True)
+    @patch.object(idrac_sushy, "_forget_remote_ssh_host_key")
+    @patch.object(idrac_sushy, "_forget_ssh_host_key")
+    @patch.object(idrac_sushy, "_probe_passwordless_ssh", return_value=False)
+    @patch.object(idrac_sushy, "run_cmd")
+    def test_key_copies_with_webcache_pw(self, mock_run, mock_probe, mock_forget_local, mock_forget_remote, mock_check, default_args, ssh_key_file):
+        # WEBCACHE_PW (never the iDRAC password) drives the sshpass path.
+        default_args.ssh_key = str(ssh_key_file)
+        with patch.dict(os.environ, {"WEBCACHE_PW": "wcpass"}, clear=False):
+            idrac_sushy.cmd_ensure_ssh_key(default_args)
+        assert mock_run.call_count == 1
+        copy_call = mock_run.call_args[0][0]
+        assert copy_call[0] == "sshpass"
+        assert "ssh-copy-id" in copy_call
+
+    @patch.object(idrac_sushy, "_forget_remote_ssh_host_key")
+    @patch.object(idrac_sushy, "_forget_ssh_host_key")
+    @patch.object(idrac_sushy, "_probe_passwordless_ssh", return_value=False)
+    @patch.object(idrac_sushy, "run_cmd")
+    def test_key_missing_generates_and_copies(self, mock_run, mock_probe, mock_forget_local, mock_forget_remote, default_args, tmp_path):
         key_path = tmp_path / "new_key.pub"
         default_args.ssh_key = str(key_path)
-        idrac_sushy.cmd_ensure_ssh_key(default_args)
+        with patch.dict(os.environ, {"WEBCACHE_PW": ""}, clear=False):
+            idrac_sushy.cmd_ensure_ssh_key(default_args)
         assert mock_run.call_count == 2
         keygen_call = mock_run.call_args_list[0][0][0]
         assert "ssh-keygen" in keygen_call
@@ -483,8 +529,9 @@ class TestBuildISO:
 # ---------------------------------------------------------------------------
 
 class TestCopyISO:
+    @patch.object(idrac_sushy, "_remote_verify_iso")
     @patch.object(idrac_sushy, "run_cmd")
-    def test_copy_success(self, mock_run, default_args, tmp_path):
+    def test_copy_success(self, mock_run, mock_verify, default_args, tmp_path):
         workdir = tmp_path / "workdir"
         workdir.mkdir()
         (workdir / "agent.x86_64.iso").write_bytes(b"\x00" * 512)
@@ -492,20 +539,22 @@ class TestCopyISO:
 
         with patch.dict(os.environ, {"ISO_HTTP_PROBE": ""}, clear=False):
             idrac_sushy.cmd_copy_iso(default_args)
-        mock_run.assert_called_once()
-        cmd = mock_run.call_args[0][0]
-        assert cmd[0] == "scp"
-        assert "rock@192.168.1.21:/apps/webcache/OSs/" in cmd[-1]
+        assert mock_run.call_count == 2  # ISO + SHA-256 sidecar
+        assert mock_run.call_args_list[0][0][0][0] == "scp"
+        assert "midu@192.168.1.22:/apps/webcache/OSs/" in mock_run.call_args_list[0][0][0][-1]
+        assert mock_run.call_args_list[1][0][0][-1].endswith("agent.x86_64.iso.sha256")
+        mock_verify.assert_called_once()
 
+    @patch.object(idrac_sushy, "_remote_verify_iso")
     @patch.object(idrac_sushy, "_timing_pause")
     @patch.object(idrac_sushy, "_probe_agent_iso_http")
     @patch.object(idrac_sushy, "run_cmd")
-    def test_copy_runs_http_probe_when_enabled(self, mock_run, mock_probe, mock_pause, default_args, tmp_path):
+    def test_copy_runs_http_probe_when_enabled(self, mock_run, mock_probe, mock_pause, mock_verify, default_args, tmp_path):
         workdir = tmp_path / "workdir"
         workdir.mkdir()
         (workdir / "agent.x86_64.iso").write_bytes(b"\x00" * 512)
         default_args.workdir = str(workdir)
-        default_args.iso_url = "http://192.168.1.21:8080/OSs/agent.x86_64.iso"
+        default_args.iso_url = "http://192.168.1.22:8080/OSs/agent.x86_64.iso"
 
         with patch.dict(os.environ, {"ISO_HTTP_PROBE": "1"}, clear=False):
             idrac_sushy.cmd_copy_iso(default_args)
@@ -515,6 +564,41 @@ class TestCopyISO:
         default_args.workdir = str(tmp_path / "empty")
         with pytest.raises(idrac_sushy.InstallerError, match="ISO not found"):
             idrac_sushy.cmd_copy_iso(default_args)
+
+
+# ---------------------------------------------------------------------------
+# Verify ISO (pre-iDRAC signature gate)
+# ---------------------------------------------------------------------------
+
+class TestVerifyISO:
+    def test_sha256_sidecar_format(self, tmp_path):
+        iso = tmp_path / "agent.x86_64.iso"
+        iso.write_bytes(b"abc")
+        digest = idrac_sushy._sha256_file(iso)
+        idrac_sushy._write_iso_sidecar(tmp_path, iso, digest)
+        assert idrac_sushy._iso_sidecar_path(tmp_path).read_text() == (
+            f"{digest}  agent.x86_64.iso\n"
+        )
+
+    @patch.object(idrac_sushy, "_remote_verify_iso")
+    def test_verify_ok(self, mock_verify, default_args, tmp_path):
+        (tmp_path / "agent.x86_64.iso").write_bytes(b"abc")
+        default_args.workdir = str(tmp_path)
+        idrac_sushy.cmd_verify_iso(default_args)
+        mock_verify.assert_called_once()
+
+    def test_verify_missing_iso_fails(self, default_args, tmp_path):
+        default_args.workdir = str(tmp_path / "empty")
+        with pytest.raises(idrac_sushy.InstallerError, match="ISO not found"):
+            idrac_sushy.cmd_verify_iso(default_args)
+
+    def test_remote_verify_failure_raises(self, default_args):
+        with patch("subprocess.run") as mock_run:
+            mock_run.return_value = type("R", (), {
+                "returncode": 1, "stdout": "agent.x86_64.iso: FAILED\n", "stderr": "",
+            })()
+            with pytest.raises(idrac_sushy.InstallerError, match="signature verification failed"):
+                idrac_sushy._remote_verify_iso(default_args)
 
 
 # ---------------------------------------------------------------------------
@@ -810,7 +894,7 @@ class TestIDRACEject:
 class TestIDRACInsert:
     @patch("time.sleep")
     def test_insert_success(self, mock_sleep, mock_idrac, default_args):
-        default_args.iso_url = "http://192.168.1.21:8080/OSs/agent.x86_64.iso"
+        default_args.iso_url = "http://192.168.1.22:8080/OSs/agent.x86_64.iso"
         with patch.object(idrac_sushy, "_get_sushy", return_value=mock_idrac["sushy"]):
             with patch.object(idrac_sushy, "connect",
                               return_value=(mock_idrac["root"], mock_idrac["manager"], mock_idrac["system"])):
@@ -820,7 +904,7 @@ class TestIDRACInsert:
     def test_insert_redfish_error(self, mock_idrac, default_args):
         ServerSideError = mock_idrac["sushy"].exceptions.ServerSideError
         mock_idrac["cd_device"].insert_media.side_effect = ServerSideError("Connection refused")
-        default_args.iso_url = "http://192.168.1.21:8080/OSs/agent.x86_64.iso"
+        default_args.iso_url = "http://192.168.1.22:8080/OSs/agent.x86_64.iso"
         with patch.object(idrac_sushy, "_get_sushy", return_value=mock_idrac["sushy"]):
             with patch.object(idrac_sushy, "connect",
                               return_value=(mock_idrac["root"], mock_idrac["manager"], mock_idrac["system"])):
@@ -900,7 +984,7 @@ class TestIDRACWaitPowerOn:
 class TestIDRACDeploy:
     @patch("time.sleep")
     def test_full_deploy_cycle(self, mock_sleep, mock_idrac, default_args):
-        default_args.iso_url = "http://192.168.1.21:8080/OSs/agent.x86_64.iso"
+        default_args.iso_url = "http://192.168.1.22:8080/OSs/agent.x86_64.iso"
         with patch.object(idrac_sushy, "_get_sushy", return_value=mock_idrac["sushy"]):
             with patch.object(idrac_sushy, "connect",
                               return_value=(mock_idrac["root"], mock_idrac["manager"], mock_idrac["system"])):
@@ -913,7 +997,7 @@ class TestIDRACDeploy:
 
     @patch("time.sleep")
     def test_deploy_timeout_raises(self, mock_sleep, mock_idrac, default_args):
-        default_args.iso_url = "http://192.168.1.21:8080/OSs/agent.x86_64.iso"
+        default_args.iso_url = "http://192.168.1.22:8080/OSs/agent.x86_64.iso"
         mock_idrac["system"].power_state = "Off"
         with patch.object(idrac_sushy, "_get_sushy", return_value=mock_idrac["sushy"]):
             with patch.object(idrac_sushy, "connect",
@@ -941,11 +1025,12 @@ class TestInstall:
              patch.object(idrac_sushy, "cmd_prepare_configs", make_spy("configs")), \
              patch.object(idrac_sushy, "cmd_build_iso", make_spy("build")), \
              patch.object(idrac_sushy, "cmd_copy_iso", make_spy("copy")), \
+             patch.object(idrac_sushy, "cmd_verify_iso", make_spy("verify")), \
              patch.object(idrac_sushy, "cmd_deploy", make_spy("deploy")), \
              patch.object(idrac_sushy, "cmd_wait_install_maybe_remediate", make_spy("wait")):
             idrac_sushy.cmd_install(default_args)
 
-        assert called == ["preflight", "ssh", "extract", "configs", "build", "copy", "deploy", "wait"]
+        assert called == ["preflight", "ssh", "extract", "configs", "build", "copy", "verify", "deploy", "wait"]
 
     def test_install_sets_iso_url_from_remote_host(self, default_args):
         default_args.iso_url = None
@@ -961,6 +1046,7 @@ class TestInstall:
              patch.object(idrac_sushy, "cmd_prepare_configs", lambda a: None), \
              patch.object(idrac_sushy, "cmd_build_iso", lambda a: None), \
              patch.object(idrac_sushy, "cmd_copy_iso", lambda a: None), \
+             patch.object(idrac_sushy, "cmd_verify_iso", lambda a: None), \
              patch.object(idrac_sushy, "cmd_deploy", spy_deploy), \
              patch.object(idrac_sushy, "cmd_wait_install_maybe_remediate", lambda a: None):
             idrac_sushy.cmd_install(default_args)
@@ -1120,7 +1206,7 @@ class TestHelpers:
 
     def test_attr_falls_back_to_defaults(self):
         args = SimpleNamespace()
-        assert idrac_sushy._attr(args, "remote_user") == "rock"
+        assert idrac_sushy._attr(args, "remote_user") == "midu"
 
     def test_attr_returns_none_for_unknown(self):
         args = SimpleNamespace()

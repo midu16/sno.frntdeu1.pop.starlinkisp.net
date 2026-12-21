@@ -115,6 +115,11 @@ jobs:
           echo $! > abi-install-diagnostics/.monitor-journal-wf.pid
           echo "Journal monitor PID $(cat abi-install-diagnostics/.monitor-journal-wf.pid) started in background."
 
+      # Webcache (ISO HTTP origin) lives on 192.168.1.22:8080 (user midu),
+      # configured in config/sno-state.yaml. The runner on 192.168.1.21
+      # pushes the ISO there with passwordless SSH (ensure-ssh-key), and
+      # `make install` verifies the webcache copy's SHA-256 against the
+      # build-time sidecar before any iDRAC deploy step. NTP stays on .21.
       - name: Run SNO install
         id: install
         run: |
@@ -127,6 +132,9 @@ jobs:
           export API_READY_STABLE_POLLS="${{ inputs.api_ready_stable_polls }}"
           export API_READY_POLL_SEC="${API_READY_POLL_SEC:-15}"
           export RELEASE_IMAGE="${{ inputs.release_image }}"
+          # First-time .21 -> .22 webcache key exchange (no-op once staged;
+          # keys live in authorized_keys and survive reboots of both nodes).
+          export WEBCACHE_PW="${{ secrets.WEBCACHE_PW }}"
           # Resolve OCP version: use workflow input if provided, otherwise read
           # version from config/sno-state.yaml
           if [[ -z "${{ inputs.ocp_version }}" ]]; then

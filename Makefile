@@ -32,6 +32,8 @@ RELEASE_FLAG  = $(if $(RELEASE_IMAGE),--release-image $(RELEASE_IMAGE),)
 export IDRAC_PW
 export IDRAC_IP
 export IDRAC_USER
+# First-time .21 -> .22 webcache key exchange only (never the iDRAC password).
+export WEBCACHE_PW
 
 export INSTALL_WAIT_ATTEMPTS
 export REMEDIATION_INSTALL_WAIT_ATTEMPTS
@@ -53,7 +55,7 @@ export IDRAC_DEPLOY_AFTER_RESTART_SEC
 
 .PHONY: help deps test test-verbose test-coverage lint clean tidy \
         install preflight ssh-key extract-installer prepare-configs \
-        build-iso copy-iso insert deploy wait-install wait-install-remediate \
+        build-iso copy-iso verify-iso insert deploy wait-install wait-install-remediate \
         remediate-mco status eject set-boot-cd set-boot-hdd restart \
         power-on power-off wait-power-on diagnostics
 
@@ -114,7 +116,7 @@ help:
 	@echo "    make status IDRAC_PW='pass'"
 	@echo "    make install IDRAC_PW='pass' OCP_VERSION=5.0.2"
 	@echo "    make install RELEASE_IMAGE=registry.example.com/ocp-release:5.0.2-x86_64'
-	@echo "    make deploy ISO_URL='http://192.168.1.21:8080/OSs/agent.x86_64.iso'"
+	@echo "    make deploy ISO_URL='http://192.168.1.22:8080/OSs/agent.x86_64.iso'"
 	@echo ""
 
 # ---- Setup -------------------------------------------------------------------
@@ -157,6 +159,9 @@ build-iso: deps
 
 copy-iso: deps
 	$(SNO) copy-iso --state $(STATE)
+
+verify-iso: deps
+	$(SNO) verify-iso --state $(STATE)
 
 # deploy / insert require the ISO URL (pass via ISO_URL).
 insert: deps

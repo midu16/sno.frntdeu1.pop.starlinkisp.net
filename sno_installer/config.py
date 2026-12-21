@@ -63,8 +63,8 @@ class Settings:
     release_image: Optional[str] = None
 
     # remote / webcache
-    remote_user: str = "rock"
-    remote_host: str = "192.168.1.21"
+    remote_user: str = "midu"
+    remote_host: str = "192.168.1.22"
     remote_path: str = "/apps/webcache/OSs/"
 
     # cluster
@@ -104,8 +104,8 @@ class Settings:
             installer=installer.get("installer") or "./openshift-install",
             ocp_version=openshift.get("version") or "5.0.0-ec.6",
             release_image=openshift.get("releaseImage") or openshift.get("release_image"),
-            remote_user=webcache.get("user") or "rock",
-            remote_host=webcache.get("host") or "192.168.1.21",
+            remote_user=webcache.get("user") or "midu",
+            remote_host=webcache.get("host") or "192.168.1.22",
             remote_path=webcache.get("remotePath") or "/apps/webcache/OSs/",
             cluster_ip=networking.get("nodeIP") or "192.168.1.133",
             ssh_key=(openshift.get("sshKey") or ""),

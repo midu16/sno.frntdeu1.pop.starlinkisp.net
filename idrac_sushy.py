@@ -1633,18 +1633,72 @@ def set_persistent_boot_disk(system, persistent=True):
     return enabled, target
 
 
+def set_boot_order_disk_first(system) -> list:
+    """Persistently put the hard disk first in the iDRAC boot order.
+
+    The default order lists ``Optical.iDRACVirtual`` ahead of
+    ``HardDisk.List``.  Reordering the *persistent* order (not a one-time
+    override) makes post-install reboots boot the installed disk while
+    the ISO stays attached, without detaching the media: the live ISO
+    serves its rootfs through a loop device on the ISO file, so
+    ejecting mid-install breaks uncached execs (EIO on /usr/bin/*).
+    ``cmd_deploy``'s one-time OEM VirtualCD boot still wins for the
+    initial ISO boot, so the initial boot is unaffected.
+    """
+    system.invalidate()
+    system.refresh(force=False)
+    order = list(getattr(system.boot, "boot_order", None) or [])
+    if not order:
+        raise InstallerError("iDRAC returned no BootOrder to reorder")
+    disks = [e for e in order if str(e).startswith("HardDisk")]
+    others = [e for e in order if not str(e).startswith("HardDisk")]
+    if not disks:
+        raise InstallerError(f"No HardDisk entry in BootOrder {order!r}")
+    new_order = disks + others
+    if new_order == order:
+        return order
+    system._conn.patch(system.path, data={"Boot": {"BootOrder": new_order}})
+    system.invalidate()
+    system.refresh(force=False)
+    actual = list(getattr(system.boot, "boot_order", None) or [])
+    if not actual or not str(actual[0]).startswith("HardDisk"):
+        raise InstallerError(
+            f"BootOrder reorder not applied (readback first entry: "
+            f"{actual[:1]!r}, wanted HardDisk first)"
+        )
+    return actual
+
+
+def _eject_virtual_media_best_effort(args, label: str) -> None:
+    """Detach the virtual media; never fail the install over it."""
+    try:
+        pw = resolve_password(args)
+        _, manager, _ = connect(args.ip, args.user, pw)
+        cd = require_cd(manager)
+        if cd.inserted:
+            cd.eject_media()
+            print(f"  Virtual media ejected ({label}).")
+        else:
+            print(f"  Virtual media already detached ({label}).")
+    except Exception as e:
+        print(f"  Eject skipped ({label}): {e}")
+
+
 def cmd_set_boot_disk_after_iso(args):
-    """Wait for the agent ISO to boot, eject it, then pin boots to disk.
+    """Confirm ISO boot, then pin subsequent boots to disk (media stays attached).
 
     Runs between ``cmd_deploy`` and ``cmd_wait_install``.  The deploy's
     one-time VirtualCD override is only consumed once the node has booted
     the ISO and the assisted-service answers on the rendezvous IP — which
-    is exactly when it is safe to detach the media: the live system runs
-    entirely from RAM, so with the CD gone every later reboot (image write
-    -> bootstrap -> installed system) falls through to the hard disk
-    instead of re-entering the ISO, wiping the assisted-service DB and
-    restarting the install in an endless loop.  The persistent Hdd
-    override is set as a second, independent guard for the same reboots.
+    is exactly when it is safe to make disk-first boot persistent for
+    every reboot that follows (image write -> bootstrap -> installed
+    system).
+
+    The virtual media must stay attached until install-complete: the
+    live ISO serves its rootfs via a loop device on the ISO file, and
+    ejecting mid-install detaches that loop (assisted-installer then
+    fails with ``fork/exec /usr/bin/rpm-ostree: input/output error``).
+    Ejecting happens only after install-complete, in ``cmd_wait_install``.
     """
     workdir = _attr(args, "workdir")
     node_ip = _rendezvous_ip_from_workdir(workdir) or _attr(args, "cluster_ip")
@@ -1678,24 +1732,15 @@ def cmd_set_boot_disk_after_iso(args):
         time.sleep(15)
     print("  Agent API up — ISO boot confirmed (one-time CD override consumed).")
     pw = resolve_password(args)
-    _, manager, system = connect(args.ip, args.user, pw)
-    # Detach the virtual media.  The iDRAC boot order lists
-    # Optical.iDRACVirtual ahead of HardDisk.List and the standard Redfish
-    # boot override is not reliably honoured by this iDRAC, so an attached
-    # CD wins every post-install reboot.  Ejecting is the only channel
-    # proven to make those reboots boot the installed disk.
+    _, _, system = connect(args.ip, args.user, pw)
+    # Pin boots to disk for every later reboot.  Both are best-effort
+    # guards: the eject-after-install-complete step is the proven
+    # protection, and a readback quirk here must not kill the run.
     try:
-        cd = require_cd(manager)
-        if cd.inserted:
-            cd.eject_media()
-            print("  Virtual media ejected — post-install reboots boot the disk.")
-        else:
-            print("  Virtual media already detached.")
+        order = set_boot_order_disk_first(system)
+        print(f"  BootOrder pinned disk-first: {order[:2]} ...")
     except Exception as e:
-        print(f"  Eject skipped: {e}")
-    # Second guard only: the eject above is the proven protection.  Never
-    # abort the install here — a readback quirk on the override must not
-    # kill a run whose media is already detached.
+        print(f"  BootOrder reorder skipped: {e}")
     try:
         enabled, target = set_persistent_boot_disk(system, persistent=True)
         print(
@@ -1994,6 +2039,9 @@ def cmd_wait_install(args):
         rc, stale_cluster = _run_wait_for_install_complete(cmd, workdir, args)
         if rc == 0 and not stale_cluster:
             print("Installation complete!")
+            # Safe to detach now: image write + post-install reboot are
+            # done, so no live-ISO loop reads remain.  Best-effort.
+            _eject_virtual_media_best_effort(args, label="install-complete")
             return
         if attempt >= attempts:
             raise subprocess.CalledProcessError(rc or 1, cmd)
@@ -2098,7 +2146,7 @@ def cmd_install(args):
         ("Copy ISO to webcache", cmd_copy_iso),
         ("Verify ISO signature on webcache", cmd_verify_iso),
         ("iDRAC deploy (eject -> insert -> boot -> restart -> wait)", cmd_deploy),
-        ("Eject ISO + pin boot to disk (after ISO boot)", cmd_set_boot_disk_after_iso),
+        ("Pin boot to disk (after ISO boot)", cmd_set_boot_disk_after_iso),
         ("Wait for install-complete", cmd_wait_install_maybe_remediate),
     ]
     total = len(steps)

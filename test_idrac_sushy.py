@@ -615,8 +615,9 @@ class TestVerifyISO:
 # ---------------------------------------------------------------------------
 
 class TestWaitInstall:
+    @patch.object(idrac_sushy, "_eject_virtual_media_best_effort")
     @patch.object(idrac_sushy, "_run_wait_for_install_complete", return_value=(0, False))
-    def test_wait_calls_installer(self, mock_run, default_args, tmp_path):
+    def test_wait_calls_installer(self, mock_run, mock_eject, default_args, tmp_path):
         installer = tmp_path / "openshift-install"
         installer.touch()
         default_args.installer = str(installer)
@@ -628,9 +629,10 @@ class TestWaitInstall:
         assert "install-complete" in cmd
         assert mock_run.call_count == 1
 
+    @patch.object(idrac_sushy, "_eject_virtual_media_best_effort")
     @patch.object(idrac_sushy, "wait_for_api_ready", return_value=True)
     @patch.object(idrac_sushy, "_run_wait_for_install_complete")
-    def test_wait_retries_on_failure(self, mock_run, mock_api, default_args, tmp_path):
+    def test_wait_retries_on_failure(self, mock_run, mock_api, mock_eject, default_args, tmp_path):
         installer = tmp_path / "openshift-install"
         installer.touch()
         workdir = tmp_path / "workdir"
@@ -664,8 +666,9 @@ class TestWaitInstall:
             idrac_sushy.cmd_wait_install(default_args)
         assert mock_run.call_count == 2
 
+    @patch.object(idrac_sushy, "_eject_virtual_media_best_effort")
     @patch.object(idrac_sushy, "_run_wait_for_install_complete")
-    def test_wait_restarts_on_stale_cluster(self, mock_run, default_args, tmp_path):
+    def test_wait_restarts_on_stale_cluster(self, mock_run, mock_eject, default_args, tmp_path):
         # Cached cluster id 404s (node reboot wiped the service DB):
         # restart wait-for without needing a kubeconfig; a fresh process
         # re-resolves the cluster by infra-env id from the state file.
@@ -1073,14 +1076,17 @@ class TestBootDiskAfterISO:
         system = MagicMock()
         system.boot.enabled = "Continuous"
         system.boot.target = "BootSource.HDD"
+        system.boot.boot_order = ["HardDisk.List.1-1", "Optical.iDRACVirtual.1-1"]
         with patch.object(idrac_sushy.urllib.request, "build_opener", return_value=opener), \
              patch.object(idrac_sushy, "connect",
                           return_value=(MagicMock(), MagicMock(), system)):
             idrac_sushy.cmd_set_boot_disk_after_iso(default_args)
-        system._conn.patch.assert_called_once()
-        data = system._conn.patch.call_args.kwargs["data"]
-        assert data == {"Boot": {"BootSourceOverrideEnabled": "Continuous",
-                                 "BootSourceOverrideTarget": "Hdd"}}
+        # Disk-first already: no BootOrder PATCH; only the override PATCH.
+        system._conn.patch.assert_called_once_with(
+            system.path,
+            data={"Boot": {"BootSourceOverrideEnabled": "Continuous",
+                           "BootSourceOverrideTarget": "Hdd"}},
+        )
 
     def test_agent_api_never_up_raises(self, default_args, monkeypatch):
         monkeypatch.setenv("IDRAC_ISO_BOOT_WAIT_SEC", "0")
@@ -1100,41 +1106,59 @@ class TestBootDiskAfterISO:
         system = MagicMock()
         system.boot.enabled = "Continuous"
         system.boot.target = "BootSource.HDD"
+        system.boot.boot_order = ["HardDisk.List.1-1", "Optical.iDRACVirtual.1-1"]
         with patch.object(idrac_sushy.urllib.request, "build_opener", return_value=opener), \
              patch.object(idrac_sushy, "connect",
                           return_value=(MagicMock(), MagicMock(), system)):
             idrac_sushy.cmd_set_boot_disk_after_iso(default_args)
         system._conn.patch.assert_called_once()
 
-    def test_ejects_media_when_inserted(self, default_args, monkeypatch):
+    def test_does_not_eject_media(self, default_args, monkeypatch):
+        # Ejecting mid-install detaches the loop device backing the
+        # live ISO rootfs (EIO on uncached execs).  Media must stay
+        # attached until install-complete.
         monkeypatch.setenv("IDRAC_ISO_BOOT_WAIT_SEC", "5")
         opener = self._opener()
         system = MagicMock()
         system.boot.enabled = "Continuous"
         system.boot.target = "BootSource.HDD"
-        cd = MagicMock()
-        cd.inserted = True
+        system.boot.boot_order = ["HardDisk.List.1-1", "Optical.iDRACVirtual.1-1"]
         with patch.object(idrac_sushy.urllib.request, "build_opener", return_value=opener), \
              patch.object(idrac_sushy, "connect",
                           return_value=(MagicMock(), MagicMock(), system)), \
-             patch.object(idrac_sushy, "require_cd", return_value=cd):
+             patch.object(idrac_sushy, "require_cd") as mock_require_cd:
             idrac_sushy.cmd_set_boot_disk_after_iso(default_args)
-        cd.eject_media.assert_called_once()
+        mock_require_cd.assert_not_called()
 
-    def test_skips_eject_when_media_absent(self, default_args, monkeypatch):
-        monkeypatch.setenv("IDRAC_ISO_BOOT_WAIT_SEC", "5")
-        opener = self._opener()
+    def test_boot_order_disk_first_reorders(self):
         system = MagicMock()
-        system.boot.enabled = "Continuous"
-        system.boot.target = "BootSource.HDD"
-        cd = MagicMock()
-        cd.inserted = False
-        with patch.object(idrac_sushy.urllib.request, "build_opener", return_value=opener), \
-             patch.object(idrac_sushy, "connect",
-                          return_value=(MagicMock(), MagicMock(), system)), \
-             patch.object(idrac_sushy, "require_cd", return_value=cd):
-            idrac_sushy.cmd_set_boot_disk_after_iso(default_args)
-        cd.eject_media.assert_not_called()
+        system.path = "/redfish/v1/Systems/System.Embedded.1"
+        system.boot.boot_order = [
+            "Optical.iDRACVirtual.1-1", "HardDisk.List.1-1", "NIC.Integrated.1-1-1",
+        ]
+        system._conn.patch.side_effect = lambda *a, **k: setattr(
+            system.boot, "boot_order",
+            ["HardDisk.List.1-1", "Optical.iDRACVirtual.1-1", "NIC.Integrated.1-1-1"])
+        result = idrac_sushy.set_boot_order_disk_first(system)
+        assert result[0] == "HardDisk.List.1-1"
+        system._conn.patch.assert_called_once_with(
+            system.path,
+            data={"Boot": {"BootOrder": [
+                "HardDisk.List.1-1", "Optical.iDRACVirtual.1-1", "NIC.Integrated.1-1-1"]}},
+        )
+
+    def test_boot_order_disk_first_noop_when_already_first(self):
+        system = MagicMock()
+        system.boot.boot_order = ["HardDisk.List.1-1", "Optical.iDRACVirtual.1-1"]
+        result = idrac_sushy.set_boot_order_disk_first(system)
+        assert result[0] == "HardDisk.List.1-1"
+        system._conn.patch.assert_not_called()
+
+    def test_boot_order_disk_first_verify_failure(self):
+        system = MagicMock()
+        system.boot.boot_order = ["Optical.iDRACVirtual.1-1", "HardDisk.List.1-1"]
+        with pytest.raises(idrac_sushy.InstallerError, match="not applied"):
+            idrac_sushy.set_boot_order_disk_first(system)
 
 
 class TestIDRACRestart:

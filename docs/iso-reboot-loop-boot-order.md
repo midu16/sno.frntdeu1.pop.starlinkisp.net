@@ -35,7 +35,7 @@ Two independent problems stack:
 
 ## Fix (workflow code, `idrac_sushy.py`)
 
-New install step **`Eject ISO + pin boot to disk (after ISO boot)`**
+Install step **`Pin boot to disk (after ISO boot)`**
 (`cmd_set_boot_disk_after_iso`), between `deploy` and
 `wait-for install-complete`:
 
@@ -44,32 +44,41 @@ New install step **`Eject ISO + pin boot to disk (after ISO boot)`**
    answers — that proves the one-time VirtualCD boot was consumed and
    the ISO is fully running. Fails loudly after `IDRAC_ISO_BOOT_WAIT_SEC`
    (default 900 s) instead of silently skipping the fix.
-2. **Eject the virtual media** (`VirtualMedia/CD` → `eject_media()`).
-   The live system runs entirely from RAM, so detaching the CD is safe;
-   with no bootable CD, every later reboot (image write → bootstrap →
-   installed system) falls through to `HardDisk.List` and boots the
-   installed system.
-3. Set the persistent `Continuous`/`Hdd` Redfish override as a second,
-   independent guard (best effort — see root cause 2).
+2. Persistently reorder `BootOrder` so `HardDisk.List` comes first
+   (`set_boot_order_disk_first`), and set the `Continuous`/`Hdd`
+   Redfish override as a second, best-effort guard (see root cause 2).
+   Every later reboot (image write → bootstrap → installed system)
+   then boots the installed disk while the ISO stays attached.
+3. **Do not eject the virtual media here.** The live ISO serves its
+   rootfs through a loop device on the ISO file (`/images/pxeboot/
+   rootfs.img on / type erofs (loop1)`); ejecting mid-install detaches
+   that loop and uncached execs fail with `fork/exec
+   /usr/bin/rpm-ostree: input/output error` (run 50848019706,
+   cluster went to `error` at `Installing: bootstrap`). The media is
+   ejected only after install-complete, in `cmd_wait_install`
+   (`_eject_virtual_media_best_effort`).
 
 `cmd_deploy` clears the persistent override before applying its
 one-time VirtualCD boot, so the ISO boot of the next run is unaffected.
 
 ## Live recovery (already-running cycle)
 
-If a cycle is mid-install with the ISO still attached:
+If a cycle is mid-install with the ISO still attached and the node
+boots it again on the post-install reboot (root cause 1 only, media
+still attached and loop reads healthy):
 
-1. Eject while the node runs (the iDRAC is independent of node power):
-   ```python
-   import idrac_sushy as m
-   _, manager, _ = m.connect("192.168.1.228", "root", "<idrac-pw>")
-   cd = m.require_cd(manager)
-   cd.eject_media()          # inserted: True -> False
-   ```
+1. Set the persistent `Continuous`/`Hdd` override + disk-first
+   `BootOrder` via `set_persistent_boot_disk` /
+   `set_boot_order_disk_first` (iDRAC is independent of node power).
 2. The current cycle's next reboot then boots the installed disk; the
    node-side install continues (bootstrap-in-place) without intervention.
 3. The runner's stale cluster id 404s are harmless for the node: the
    wait retries and re-syncs once the cluster API at `:6443` answers.
+
+**Never eject while the node runs the live ISO** — see the fix section
+above (loop1 EIO). If the media was already ejected and loop reads
+fail, re-inserting does not restore the detached loop device; reboot
+the node into the ISO with a fresh `cmd_deploy` cycle instead.
 
 ## Stale cluster id in the runner (defense in depth)
 
@@ -96,6 +105,7 @@ during the install). `INSTALL_WAIT_STALE_CLUSTER_404S=0` disables it.
 
 - After the fix's reboot: `grep -o 'coreos.liveiso=[^ ]*' /proc/cmdline`
   must print **nothing** (`NO-LIVEISO (booted from disk)`).
-- `VirtualMedia/CD` reports `Inserted: false` after the new step.
-- Tests: `TestBootDiskAfterISO` (API wait, eject, no-eject-when-absent)
+- `VirtualMedia/CD` stays `Inserted: true` during install and reports
+  `Inserted: false` only after install-complete.
+- Tests: `TestBootDiskAfterISO` (API wait, no-eject, BootOrder reorder)
   and `TestPersistentBootDisk` in `test_idrac_sushy.py`.

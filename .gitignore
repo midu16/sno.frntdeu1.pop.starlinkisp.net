@@ -24,6 +24,7 @@ dist/
 # Logs
 logs/
 *.log
+abi-install-diagnostics/
 
 # Configuration files with sensitive data
 go-installer/idrac_config.yaml

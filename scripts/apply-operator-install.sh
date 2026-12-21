@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Apply abi-master-0/extra-manifests/operator-install in two phases with retries.
+# Apply sno-hub-deployment in two phases with retries.
 #
 # Phase 1 (critical): LVMS/SR-IOV/PTP/logging/lightspeed — OwnNamespace-style
 # operators that Day-2 config waits on.
 # Phase 2 (remaining): GitOps/RHOAI/SNR (AllNamespaces) + MinIO (needs lvms-vg1).
 #
-# Prefer this over a single "oc apply -f operator-install/" so AllNamespaces
+# Prefer this over a single "oc apply -f sno-hub-deployment/" so AllNamespaces
 # CSV copies do not contend with LVMS/SR-IOV InstallPlan creation.
 #
 # Usage:
@@ -32,7 +32,7 @@ if ! oc --kubeconfig="$KUBECONFIG" config view --minify >/dev/null 2>&1; then
 fi
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-DIR="${ROOT}/abi-master-0/extra-manifests/operator-install"
+DIR="${ROOT}/sno-hub-deployment"
 
 if [[ ! -d "$DIR" ]]; then
   echo "Directory not found: $DIR" >&2

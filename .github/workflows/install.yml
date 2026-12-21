@@ -243,7 +243,20 @@ jobs:
             --kubeconfig="${KUBECONFIG_PATH}" --approve-only
 
       - name: Apply node-exporter-zoneinfo (monitoring)
-        run: oc apply --kubeconfig="${KUBECONFIG_PATH}" -k abi-master-0/extra-manifests/node-exporter-zoneinfo/
+        run: |
+          oc apply --kubeconfig="${KUBECONFIG_PATH}" -k abi-master-0/extra-manifests/node-exporter-zoneinfo/
+
+
+      - name: Validating the LVMS configuration and state
+        run: |
+          oc --kubeconfig="${KUBECONFIG_PATH}" -n openshift-storage wait lvmcluster lvmcluster --for=jsonpath='{.status.state}'=Ready --timeout=900s
+          oc --kubeconfig="${KUBECONFIG_PATH}" patch storageclass lvms-vg1 -p '{"metadata": {"annotations":{"storageclass.kubernetes.io/is-default-class":"true"}}}'
+
+      - name: Patch ArgoCD to ignore differences for MCE/MCH overrides 
+        run: |
+          oc --kubeconfig="${KUBECONFIG_PATH}" patch argocd openshift-gitops -n openshift-gitops --type=merge --patch-file abi-master-0/gitops/argocd-patch.json
+          oc --kubeconfig="${KUBECONFIG_PATH}" wait --for=condition=Ready pod -lapp.kubernetes.io/name=openshift-gitops-repo-server -n openshift-gitops
+          oc --kubeconfig="${KUBECONFIG_PATH}" -n openshift-gitops adm policy add-cluster-role-to-user cluster-admin -z openshift-gitops-argocd-application-controller
 
       - name: Upload auth artifact for kubeconfig
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02

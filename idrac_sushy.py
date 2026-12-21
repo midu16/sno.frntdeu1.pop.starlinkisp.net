@@ -1721,7 +1721,8 @@ def cmd_deploy(args):
         # iDRAC returns HTTP 409 "Server is already powered OFF" when a
         # ForceRestart is issued to a node that is down; in that case just
         # confirm the node is (or can be) powered on via the poll below.
-        if e.response is not None and getattr(e.response, "status_code", None) == 409:
+        # sushy's HTTPError exposes status_code directly (no .response).
+        if getattr(e, "status_code", None) == 409:
             print("  Restart rejected (node off); will start via PowerOn poll.")
             system.reset_system(sushy.RESET_TYPE_ON)
         else:

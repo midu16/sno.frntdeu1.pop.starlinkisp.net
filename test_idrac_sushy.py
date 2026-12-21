@@ -116,6 +116,15 @@ def mock_sushy():
     mock.RESET_TYPE_FORCE_OFF = "ForceOff"
     mock.exceptions = MagicMock()
     mock.exceptions.ServerSideError = type("ServerSideError", (Exception,), {})
+
+    class FakeHTTPError(Exception):
+        """Mimics sushy.exceptions.HTTPError: status_code on the exception."""
+
+        def __init__(self, status_code):
+            super().__init__(f"HTTP error {status_code}")
+            self.status_code = status_code
+
+    mock.exceptions.HTTPError = FakeHTTPError
     return mock
 
 
@@ -1037,6 +1046,26 @@ class TestIDRACDeploy:
                 with patch.dict(os.environ, {"IDRAC_DEPLOY_INSERT_VERIFY_SEC": "0"}, clear=False):
                     with pytest.raises(idrac_sushy.InstallerError, match="not inserted"):
                         idrac_sushy.cmd_deploy(default_args)
+
+    @patch("time.sleep")
+    def test_deploy_force_restart_409_falls_back_to_power_on(self, mock_sleep, mock_idrac, default_args):
+        # iDRAC answers 409 "Server is already powered OFF" for ForceRestart
+        # on a down node. sushy's HTTPError carries status_code directly
+        # (no .response attribute) — the 409 must be detected and followed
+        # by RESET_TYPE_ON instead of crashing with AttributeError.
+        default_args.iso_url = "http://192.168.1.22:8080/OSs/agent.x86_64.iso"
+        mock_idrac["system"].power_state = "Off"
+        err = mock_idrac["sushy"].exceptions.HTTPError(409)
+        mock_idrac["system"].reset_system.side_effect = [err, None]
+        with patch.object(idrac_sushy, "_get_sushy", return_value=mock_idrac["sushy"]):
+            with patch.object(idrac_sushy, "connect",
+                              return_value=(mock_idrac["root"], mock_idrac["manager"], mock_idrac["system"])):
+                default_args.attempts = 2
+                default_args.interval = 0
+                with pytest.raises(idrac_sushy.InstallerError, match="Timeout"):
+                    idrac_sushy.cmd_deploy(default_args)
+        calls = [c[0][0] for c in mock_idrac["system"].reset_system.call_args_list]
+        assert calls == ["ForceRestart", "On"]
 
 
 # ---------------------------------------------------------------------------

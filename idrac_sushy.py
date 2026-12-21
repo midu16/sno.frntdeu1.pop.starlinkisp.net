@@ -1666,13 +1666,26 @@ def cmd_deploy(args):
         "IDRAC_DEPLOY_AFTER_INSERT_SEC",
         10,
     )
-    cd.invalidate()
-    cd.refresh(force=False)
-    if not cd.inserted:
-        raise InstallerError(
-            "Virtual media is not inserted after insert_virtual_media — "
-            "cannot set one-time boot to VirtualCD. Check iDRAC virtual media status."
-        )
+    # The BMC can take a while to finish attaching an ~856 MB ISO fetched
+    # from the webcache origin (single-shot check saw Inserted=False right
+    # after the 120s settle and aborted the deploy). Poll until the Redfish
+    # Inserted flag flips, up to IDRAC_DEPLOY_INSERT_VERIFY_SEC (default 180).
+    verify_sec = int(os.environ.get("IDRAC_DEPLOY_INSERT_VERIFY_SEC", "180") or 0)
+    deadline = time.time() + max(verify_sec, 0)
+    while True:
+        cd.invalidate()
+        cd.refresh(force=False)
+        if cd.inserted:
+            break
+        if time.time() >= deadline:
+            raise InstallerError(
+                "Virtual media is not inserted after insert_virtual_media "
+                f"(waited {verify_sec}s) — cannot set one-time boot to VirtualCD. "
+                "Check iDRAC virtual media status and webcache reachability "
+                f"from the BMC ({iso_url})."
+            )
+        print(f"  Waiting for VirtualCD mount (Inserted=False), {iso_url} ...")
+        time.sleep(10)
     print(f"  Inserted: {cd.inserted}  Image: {cd.image}")
     print(SEPARATOR)
 

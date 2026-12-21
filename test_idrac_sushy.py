@@ -1005,6 +1005,39 @@ class TestIDRACDeploy:
                 with pytest.raises(idrac_sushy.InstallerError, match="Timeout"):
                     idrac_sushy.cmd_deploy(default_args)
 
+    @patch("time.sleep")
+    def test_deploy_polls_until_media_inserted(self, mock_sleep, mock_idrac, default_args):
+        # BMC takes time to attach the ISO: Inserted flips False -> True
+        # on the second refresh. Deploy must poll, not abort on first check.
+        default_args.iso_url = "http://192.168.1.22:8080/OSs/agent.x86_64.iso"
+        cd = mock_idrac["cd_device"]
+        states = iter([False, True])
+        cd.inserted = False
+
+        def _refresh(*_a, **_k):
+            cd.inserted = next(states)
+
+        cd.refresh.side_effect = _refresh
+        with patch.object(idrac_sushy, "_get_sushy", return_value=mock_idrac["sushy"]):
+            with patch.object(idrac_sushy, "connect",
+                              return_value=(mock_idrac["root"], mock_idrac["manager"], mock_idrac["system"])):
+                with patch.dict(os.environ, {"IDRAC_DEPLOY_INSERT_VERIFY_SEC": "60"}, clear=False):
+                    idrac_sushy.cmd_deploy(default_args)
+        mock_idrac["system"].reset_system.assert_called_once_with("ForceRestart")
+
+    @patch("time.sleep")
+    def test_deploy_media_never_inserted_raises(self, mock_sleep, mock_idrac, default_args):
+        default_args.iso_url = "http://192.168.1.22:8080/OSs/agent.x86_64.iso"
+        cd = mock_idrac["cd_device"]
+        cd.insert_media.side_effect = None  # mount "succeeds" but flag never flips
+        cd.inserted = False
+        with patch.object(idrac_sushy, "_get_sushy", return_value=mock_idrac["sushy"]):
+            with patch.object(idrac_sushy, "connect",
+                              return_value=(mock_idrac["root"], mock_idrac["manager"], mock_idrac["system"])):
+                with patch.dict(os.environ, {"IDRAC_DEPLOY_INSERT_VERIFY_SEC": "0"}, clear=False):
+                    with pytest.raises(idrac_sushy.InstallerError, match="not inserted"):
+                        idrac_sushy.cmd_deploy(default_args)
+
 
 # ---------------------------------------------------------------------------
 # Full install orchestration

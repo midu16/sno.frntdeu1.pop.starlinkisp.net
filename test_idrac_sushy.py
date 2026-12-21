@@ -1025,6 +1025,19 @@ class TestPersistentBootDisk:
         assert "Continuous" in enabled
         assert "HDD" in target
 
+    def test_set_persistent_boot_disk_sushy_enum_repr(self):
+        # Live iDRAC readback via sushy returns enum reprs, not plain
+        # strings; verification must accept them (regression: a
+        # case-sensitive "Continuous" check aborted run 50840666569
+        # after the eject had already succeeded).
+        system = MagicMock()
+        system.path = self.SYSTEM_PATH
+        system.boot.enabled = "BootSourceOverrideEnabled.CONTINUOUS"
+        system.boot.target = "BootSource.HDD"
+        enabled, target = idrac_sushy.set_persistent_boot_disk(system, persistent=True)
+        assert "CONTINUOUS" in enabled
+        assert "HDD" in target
+
     def test_clear_persistent_boot_disk(self):
         system = MagicMock()
         system.path = self.SYSTEM_PATH

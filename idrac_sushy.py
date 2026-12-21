@@ -1619,7 +1619,13 @@ def set_persistent_boot_disk(system, persistent=True):
     boot = system.boot
     enabled = str(getattr(boot, "enabled", "") or "")
     target = str(getattr(boot, "target", "") or "")
-    if persistent and ("Continuous" not in enabled or "HDD" not in target.upper()):
+    # sushy's BootField returns enum reprs such as
+    # "BootSourceOverrideEnabled.CONTINUOUS" / "BootSource.HDD" — compare
+    # case-insensitively (a case-sensitive "Continuous" check false-alarms
+    # and aborts the install after the eject has already succeeded).
+    if persistent and (
+        "CONTINUOUS" not in enabled.upper() or "HDD" not in target.upper()
+    ):
         raise InstallerError(
             "Persistent boot override to hard disk was not applied "
             f"(BootSourceOverrideEnabled={enabled!r}, target={target!r})"
@@ -1687,12 +1693,18 @@ def cmd_set_boot_disk_after_iso(args):
             print("  Virtual media already detached.")
     except Exception as e:
         print(f"  Eject skipped: {e}")
-    enabled, target = set_persistent_boot_disk(system, persistent=True)
-    print(
-        "Persistent boot override set to hard disk "
-        f"(enabled={enabled}, target={target}) — post-install reboots will "
-        "boot the installed system instead of the ISO."
-    )
+    # Second guard only: the eject above is the proven protection.  Never
+    # abort the install here — a readback quirk on the override must not
+    # kill a run whose media is already detached.
+    try:
+        enabled, target = set_persistent_boot_disk(system, persistent=True)
+        print(
+            "Persistent boot override set to hard disk "
+            f"(enabled={enabled}, target={target}) — post-install reboots will "
+            "boot the installed system instead of the ISO."
+        )
+    except Exception as e:
+        print(f"  Persistent boot override skipped: {e}")
 
 
 def cmd_restart(args):

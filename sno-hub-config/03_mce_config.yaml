@@ -3,6 +3,7 @@ kind: MultiClusterEngine
 metadata:
   annotations:
     argocd.argoproj.io/sync-wave: "0"
+    argocd.argoproj.io/compare-options: IgnoreExtraneous
   name: multiclusterengine
 spec:
   availabilityConfig: Basic

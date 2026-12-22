@@ -23,8 +23,8 @@ spec:
       enabled: true	
     - name: insights
       enabled: false	
-    - name: multicluster-observability	
-      enabled: trie	
+    - name: multicluster-observability
+      enabled: true
     - name: search	
       enabled: true	    
     - name: submariner-addon

@@ -49,76 +49,8 @@ data:
     j1Vjhi1fRTJYC2HufQTRBU59q5UMCJv9h4DL7PXxdU/pU6QcSqCjhdW23h5v3jFf
     D2ZstQ/cXUdYuYwAL4IrUapzFj5O1uRS0u8Wi4rxVbV6IGkBmxoRjYZ/BDB58z0L
     DIYF8NDS/3nLcK1W3U5WWyELwMLeTnA8tbihURDpn37hCGrdST/lZRNkts0sKGTU
-    UBKh3363kdcTs6n9WvxO2c0mdcrH0oD/JspJJ3Z0xfKiYLGKH4Y8YwaXO+Lc1d7A
+    UBKh3363kdcTs6n9WvxO2c0mdcrH0oD/JspJJ3Z0xfKiYLGKH4YwaXO+Lc1d7A
     T7R7Vq5p+7mYVBUqVzuZGCovedrB5Pg4eUBuTKgq58qmNUD3r1KHNxxhUNxOXdw0
     zb9EcGGBChoihLC8I6AO181ftCsRm62uwxdJB0HAkW7otgHNvaeLxPni12hKgZPn
     T68qyOGPeUPHw5DYCzR8NYNofkS89L0a9o/ikaTjs3bqs+50zBqXbQGSCVjq
     -----END CERTIFICATE-----
----
-apiVersion: loki.grafana.com/v1
-kind: LokiStack
-metadata:
-  name: logging-loki
-  namespace: openshift-logging
-spec:
-  limits:
-    global:
-      ingestion:
-        ingestionRate: 15
-  managementState: Managed
-  replicationFactor: 1
-  # https://docs.redhat.com/en/documentation/openshift_container_platform/4.18/html/logging/logging-6-2#log6x-loki-sizing_log6x-loki-6.2
-  size: 1x.demo
-  storage:
-    schemas:
-    - effectiveDate: "2024-10-01"
-      version: v13
-    secret:
-      name: logging-loki-s3
-      type: s3
-  storageClassName: lvms-vg1
-  tenants:
-    authentication:
-    - mTLS:
-        ca:
-          caName: tenant-snos
-      tenantId: tenant-snos
-      tenantName: tenant-snos
-    authorization:
-      roleBindings:
-      - name: write-logs
-        roles:
-        - write-logs
-        subjects:
-        - kind: group
-          name: logging-ocm-addon
-      - name: read-logs
-        roles:
-        - read-logs
-        subjects:
-        - kind: group
-          name: logging-ocm-addon
-      roles:
-      - name: read-logs
-        permissions:
-        - read
-        resources:
-        - logs
-        tenants:
-        - tenant-snos
-      - name: write-logs
-        permissions:
-        - write
-        resources:
-        - logs
-        tenants:
-        - tenant-snos
-    mode: static
-  rules:
-    enabled: true
-    selector:
-      matchLabels:
-        openshift.io/cluster-monitoring: "true"
-    namespaceSelector:
-      matchLabels:
-        openshift.io/cluster-monitoring: "true"

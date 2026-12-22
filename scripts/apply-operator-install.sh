@@ -47,7 +47,6 @@ PHASE1=(
   99_08_lightspeed.yaml
 )
 PHASE2=(
-  99_01_argo.yaml
   99_09_rhoai.yaml
   99_10_snr.yaml
   99_07_minio.yaml

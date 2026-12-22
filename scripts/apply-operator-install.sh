@@ -33,12 +33,15 @@ fi
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 DIR="${ROOT}/sno-hub-deployment"
+OPERATOR_INSTALL="${ROOT}/abi-master-0/extra-manifests/operator-install"
+GITOPS="${ROOT}/abi-master-0/gitops"
 
 if [[ ! -d "$DIR" ]]; then
   echo "Directory not found: $DIR" >&2
   exit 1
 fi
 
+# Phase 1 (critical): OwnNamespace operators.
 PHASE1=(
   99_03_lvms.yaml
   99_05_sriov.yaml
@@ -46,12 +49,19 @@ PHASE1=(
   99_02_logging.yaml
   99_08_lightspeed.yaml
 )
+# Phase 2 (remaining): AllNamespaces operators + MinIO (PVC needs lvms-vg1).
+# Note: 99_01_argo.yaml is intentionally NOT here — it is sourced from
+# abi-master-0/extra-manifests/operator-install/ and handled specially below
+# (install -> wait for the operator -> gitops manifests).
 PHASE2=(
   99_09_rhoai.yaml
   99_10_snr.yaml
   99_07_minio.yaml
   99_07_minio_routes.yaml
 )
+
+# Argo CD operator Subscription source + gitops manifests used in phase 2.
+ARGO_SRC="${OPERATOR_INSTALL}/99_01_argo.yaml"
 
 MODE="all"
 case "${1:-}" in
@@ -92,10 +102,71 @@ apply_list() {
   done
 }
 
+# Approve any pending OLM InstallPlan(s) in openshift-gitops-operator so the
+# Argo CD Subscription (installPlanApproval: Manual) can start the operator.
+approve_argo_installplan() {
+  local ips
+  ips=$(oc --kubeconfig="$KUBECONFIG" get installplan -n openshift-gitops-operator \
+    -o name 2>/dev/null || true)
+  local ip
+  for ip in $ips; do
+    [[ -n "$ip" ]] || continue
+    echo "  approving ${ip} ..."
+    oc --kubeconfig="$KUBECONFIG" patch "$ip" -n openshift-gitops-operator \
+      --type=merge -p '{"spec":{"approved":true}}' >/dev/null 2>&1 || true
+  done
+}
+
+# Poll for the Argo CD operator to finish installing ArgoCD. The operator
+# creates the openshift-gitops namespace when it provisions the ArgoCD CR.
+wait_for_argo_operator() {
+  local timeout="${1:-900}"
+  local deadline
+  deadline=$(( $(date +%s) + timeout ))
+  echo "Waiting for Argo CD operator to install ArgoCD (openshift-gitops namespace) ..."
+  while [[ $(date +%s) -lt $deadline ]]; do
+    if oc --kubeconfig="$KUBECONFIG" get namespace openshift-gitops >/dev/null 2>&1; then
+      echo "  openshift-gitops namespace found — Argo CD operator installed."
+      return 0
+    fi
+    echo "  still waiting for openshift-gitops namespace ..."
+    sleep 15
+  done
+  echo "WARNING: timed out waiting for Argo CD operator to install ArgoCD." >&2
+  return 1
+}
+
 if [[ "$MODE" == "all" || "$MODE" == "phase1" ]]; then
   apply_list "phase1" "${PHASE1[@]}"
 fi
+
 if [[ "$MODE" == "all" || "$MODE" == "phase2" ]]; then
+  # --- 2a. Install Argo CD operator from the operator-install source. ---
+  if [[ -f "$ARGO_SRC" ]]; then
+    echo "=== phase2: installing Argo CD operator from 99_01_argo.yaml ==="
+    apply_file "$ARGO_SRC"
+    approve_argo_installplan
+    wait_for_argo_operator
+  else
+    echo "WARNING: $ARGO_SRC not found; skipping Argo CD operator install." >&2
+  fi
+
+  # --- 2b. GitOps manifests: clusterrolebinding, argocd patch, repo-server wait, policy. ---
+  if [[ -d "$GITOPS" ]]; then
+    echo "=== phase2: applying Argo CD gitops manifests ==="
+    oc --kubeconfig="$KUBECONFIG" apply -f "${GITOPS}/argocd-clusterrolebinding.yaml"
+    oc --kubeconfig="$KUBECONFIG" patch argocd openshift-gitops -n openshift-gitops \
+      --type=merge --patch-file "${GITOPS}/argocd-patch.json"
+    oc --kubeconfig="$KUBECONFIG" wait --for=condition=Ready \
+      pod -lapp.kubernetes.io/name=openshift-gitops-repo-server -n openshift-gitops \
+      --timeout=900s
+    oc --kubeconfig="$KUBECONFIG" -n openshift-gitops adm policy add-cluster-role-to-user \
+      cluster-admin -z openshift-gitops-argocd-application-controller
+  else
+    echo "WARNING: $GITOPS not found; skipping gitops manifests." >&2
+  fi
+
+  # --- 2c. Remaining phase 2 AllNamespaces operators + MinIO. ---
   apply_list "phase2" "${PHASE2[@]}"
 fi
 

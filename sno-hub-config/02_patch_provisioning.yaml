@@ -6,4 +6,7 @@ metadata:
     argocd.argoproj.io/sync-wave: "0"
   name: provisioning-configuration
 spec:
+  provisioningIP: 192.168.1.133
+  provisioningDHCPRange: 192.168.1.134,192.168.1.139
+  provisioningNetworkCIDR: 192.168.1.0/24
   watchAllNamespaces: true

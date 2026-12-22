@@ -14,7 +14,7 @@ kind: OperatorGroup
 metadata:
   annotations:
     argocd.argoproj.io/compare-options: IgnoreExtraneous
-    name: openshift-oadp
+  name: openshift-oadp
   namespace: openshift-oadp
 spec:
   targetNamespaces:

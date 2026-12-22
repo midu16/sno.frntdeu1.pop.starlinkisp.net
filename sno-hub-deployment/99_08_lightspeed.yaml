@@ -20,7 +20,6 @@ kind: OperatorGroup
 metadata:
   annotations:
     argocd.argoproj.io/compare-options: IgnoreExtraneous
-    olm.providedAPIs: OLSConfig.v1alpha1.ols.openshift.io
   generateName: openshift-lightspeed
   name: openshift-lightspeed
   namespace: openshift-lightspeed

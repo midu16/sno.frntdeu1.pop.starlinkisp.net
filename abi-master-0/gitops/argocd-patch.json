@@ -20,47 +20,6 @@
           "emptyDir": {}
         }
       ],
-      "initContainers": [
-        {
-          "resources": {
-          },
-          "terminationMessagePath": "/dev/termination-log",
-          "name": "kustomize-plugin",
-          "command": [
-            "/exportkustomize.sh"
-          ],
-          "args": [
-            "/.config"
-          ],
-          "imagePullPolicy": "Always",
-          "volumeMounts": [
-            {
-              "name": "kustomize",
-              "mountPath": "/.config"
-            }
-          ],
-          "terminationMessagePolicy": "File",
-          "image": "192.168.1.22:5000/openshift4/ztp-site-generate-rhel8:v5.0.0"
-        },
-        {
-          "args": [
-            "-c",
-            "mkdir -p /.config/kustomize/plugin/policy.open-cluster-management.io/v1/policygenerator && cp /policy-generator/PolicyGenerator-not-fips-compliant /.config/kustomize/plugin/policy.open-cluster-management.io/v1/policygenerator/PolicyGenerator"
-          ],
-          "command": [
-            "/bin/bash"
-          ],
-          "image": "192.168.1.22:5000/rhacm2/multicluster-operators-subscription-rhel9:v5.0.0",
-          "name": "policy-generator-install",
-          "imagePullPolicy": "Always",
-          "volumeMounts": [
-            {
-              "mountPath": "/.config",
-              "name": "kustomize"
-            }
-          ]
-        }
-      ],
       "volumeMounts": [
         {
           "name": "kustomize",

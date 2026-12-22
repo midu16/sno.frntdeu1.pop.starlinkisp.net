@@ -33,11 +33,15 @@ spec:
       enabled: true	
     - name: cluster-backup
       enabled: true	
-    - name: fine-grained-rbac	
-      enabled: false	
+    - name: fine-grained-rbac
+      enabled: false
+      configOverrides: {}
     - name: cnv-mtv-integrations
-      enabled: false	
-        
+      enabled: false
+      configOverrides: {}
+    - name: multicluster-engine
+      enabled: true
+      configOverrides: {}
 ---
 # Removed: multiclusterhub-operator-pull-secret for infra.5g-deployment.lab:8443.
 # This cluster's only local registry (192.168.1.22:5000) has no auth, and the

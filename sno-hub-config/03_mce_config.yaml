@@ -18,3 +18,57 @@ spec:
     - name: hypershift-local-hosting
       enabled: false
       configOverrides: {}
+    - name: assisted-service
+      enabled: true
+      configOverrides: {}
+    - name: cluster-lifecycle
+      enabled: true
+      configOverrides: {}
+    - name: cluster-manager
+      enabled: true
+      configOverrides: {}
+    - name: cluster-permission
+      enabled: true
+      configOverrides: {}
+    - name: discovery
+      enabled: true
+      configOverrides: {}
+    - name: fleet-navigation
+      enabled: true
+      configOverrides: {}
+    - name: hive
+      enabled: true
+      configOverrides: {}
+    - name: server-foundation
+      enabled: true
+      configOverrides: {}
+    - name: cluster-proxy-addon
+      enabled: true
+      configOverrides: {}
+    - name: local-cluster
+      enabled: true
+      configOverrides: {}
+    - name: managedserviceaccount
+      enabled: true
+      configOverrides: {}
+    - name: cluster-api
+      enabled: false
+      configOverrides: {}
+    - name: cluster-api-provider-aws
+      enabled: false
+      configOverrides: {}
+    - name: cluster-api-provider-azure-preview
+      enabled: false
+      configOverrides: {}
+    - name: cluster-api-provider-metal3
+      enabled: false
+      configOverrides: {}
+    - name: cluster-api-provider-openshift-assisted
+      enabled: false
+      configOverrides: {}
+    - name: maestro-preview
+      enabled: false
+      configOverrides: {}
+    - name: console-mce
+      enabled: true
+      configOverrides: {}

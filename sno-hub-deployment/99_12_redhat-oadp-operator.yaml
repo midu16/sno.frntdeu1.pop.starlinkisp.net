@@ -12,7 +12,9 @@ metadata:
 apiVersion: operators.coreos.com/v1
 kind: OperatorGroup
 metadata:
-  name: openshift-oadp
+  annotations:
+    argocd.argoproj.io/compare-options: IgnoreExtraneous
+    name: openshift-oadp
   namespace: openshift-oadp
 spec:
   targetNamespaces:

@@ -24,13 +24,13 @@ spec:
     - name: insights
       enabled: false	
     - name: multicluster-observability	
-      enabled: true	
+      enabled: trie	
     - name: search	
       enabled: true	    
     - name: submariner-addon
-      enabled: true	
+      enabled: false	
     - name: volsync
-      enabled: true	
+      enabled: false
     - name: cluster-backup
       enabled: true	
     - name: fine-grained-rbac

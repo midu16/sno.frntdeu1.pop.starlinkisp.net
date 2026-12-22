@@ -14,5 +14,4 @@ resources:
   - 99_11_multicluster-engine.yaml
   - 99_12_redhat-oadp-operator.yaml
   - 99_13_topology-aware-lifecycle-manager.yaml
-  - 99_14_cluster-logging.yaml
   - 99_15_openshift-cert-manager-operator.yaml

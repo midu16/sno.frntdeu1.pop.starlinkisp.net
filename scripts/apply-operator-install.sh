@@ -118,18 +118,18 @@ approve_argo_installplan() {
 }
 
 # Poll for the Argo CD operator to finish installing ArgoCD. The operator
-# creates the openshift-gitops namespace when it provisions the ArgoCD CR.
+# creates the openshift-gitops namespace and the ArgoCD CR when it provisions.
 wait_for_argo_operator() {
   local timeout="${1:-900}"
   local deadline
   deadline=$(( $(date +%s) + timeout ))
-  echo "Waiting for Argo CD operator to install ArgoCD (openshift-gitops namespace) ..."
+  echo "Waiting for Argo CD operator to install ArgoCD (argocd CR openshift-gitops) ..."
   while [[ $(date +%s) -lt $deadline ]]; do
-    if oc --kubeconfig="$KUBECONFIG" get namespace openshift-gitops >/dev/null 2>&1; then
-      echo "  openshift-gitops namespace found — Argo CD operator installed."
+    if oc --kubeconfig="$KUBECONFIG" get argocd openshift-gitops -n openshift-gitops >/dev/null 2>&1; then
+      echo "  ArgoCD CR openshift-gitops found — Argo CD operator installed."
       return 0
     fi
-    echo "  still waiting for openshift-gitops namespace ..."
+    echo "  still waiting for ArgoCD CR openshift-gitops ..."
     sleep 15
   done
   echo "WARNING: timed out waiting for Argo CD operator to install ArgoCD." >&2

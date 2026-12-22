@@ -1072,6 +1072,7 @@ class TestBootDiskAfterISO:
 
     def test_success_sets_override(self, default_args, monkeypatch):
         monkeypatch.setenv("IDRAC_ISO_BOOT_WAIT_SEC", "5")
+        monkeypatch.setenv("IDRAC_ISO_BOOT_STABILIZE_SEC", "0")
         opener = self._opener()
         system = MagicMock()
         system.boot.enabled = "Continuous"
@@ -1088,17 +1089,33 @@ class TestBootDiskAfterISO:
                            "BootSourceOverrideTarget": "Hdd"}},
         )
 
-    def test_agent_api_never_up_raises(self, default_args, monkeypatch):
+    def test_agent_api_never_up_pins_boot_disk_anyway(self, default_args, monkeypatch):
+        # Agent API never answers within the (tiny) wait window: the step must
+        # warn and still pin boot to disk instead of hard-failing, so a missing
+        # agent API never leaves the boot override unset (reboot loop risk).
         monkeypatch.setenv("IDRAC_ISO_BOOT_WAIT_SEC", "0")
+        monkeypatch.setenv("IDRAC_ISO_BOOT_STABILIZE_SEC", "0")
         opener = self._opener(side_effect=OSError("connection refused"))
-        with patch.object(idrac_sushy.urllib.request, "build_opener", return_value=opener):
-            with pytest.raises(idrac_sushy.InstallerError, match="did not answer within"):
-                idrac_sushy.cmd_set_boot_disk_after_iso(default_args)
+        system = MagicMock()
+        system.boot.enabled = "Continuous"
+        system.boot.target = "BootSource.HDD"
+        system.boot.boot_order = ["HardDisk.List.1-1", "Optical.iDRACVirtual.1-1"]
+        with patch.object(idrac_sushy.urllib.request, "build_opener", return_value=opener), \
+             patch.object(idrac_sushy, "connect",
+                          return_value=(MagicMock(), MagicMock(), system)):
+            idrac_sushy.cmd_set_boot_disk_after_iso(default_args)
+        # Boot override still applied despite the agent API being down.
+        system._conn.patch.assert_any_call(
+            system.path,
+            data={"Boot": {"BootSourceOverrideEnabled": "Continuous",
+                           "BootSourceOverrideTarget": "Hdd"}},
+        )
 
     def test_http_error_counts_as_service_up(self, default_args, monkeypatch):
         # urlopen raises HTTPError for 401/404 — that still proves the
         # agent API answered, so the override must be applied.
         monkeypatch.setenv("IDRAC_ISO_BOOT_WAIT_SEC", "5")
+        monkeypatch.setenv("IDRAC_ISO_BOOT_STABILIZE_SEC", "0")
         opener = self._opener(
             side_effect=idrac_sushy.urllib.error.HTTPError(
                 "url", 401, "unauthorized", {}, None)
@@ -1118,6 +1135,7 @@ class TestBootDiskAfterISO:
         # live ISO rootfs (EIO on uncached execs).  Media must stay
         # attached until install-complete.
         monkeypatch.setenv("IDRAC_ISO_BOOT_WAIT_SEC", "5")
+        monkeypatch.setenv("IDRAC_ISO_BOOT_STABILIZE_SEC", "0")
         opener = self._opener()
         system = MagicMock()
         system.boot.enabled = "Continuous"

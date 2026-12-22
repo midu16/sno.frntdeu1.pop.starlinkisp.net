@@ -1723,26 +1723,40 @@ def cmd_set_boot_disk_after_iso(args):
     print(f"Waiting for node to finish ISO boot stabilization ({stabilize_sec}s) ...")
     time.sleep(stabilize_sec)
     print("  Stabilization complete — proceeding to agent API poll.")
+    print(f"Waiting for agent API on node (ISO boot): {url}")
+    api_confirmed = False
     while True:
         try:
             with opener.open(url, timeout=10) as resp:
                 if getattr(resp, "status", 200) < 500:
+                    api_confirmed = True
                     break
         except urllib.error.HTTPError:
             # Any HTTP answer (401/404) proves the service is up.
+            api_confirmed = True
             break
         except Exception:
             pass
         if time.time() >= deadline:
-            raise InstallerError(
-                f"Node agent API did not answer within {wait_sec}s after deploy "
-                f"({url}) — ISO boot not confirmed, so the persistent boot "
-                "override was NOT set. Check that the one-time VirtualCD boot "
-                "was honoured (the node may have booted from disk instead)."
-            )
+            break
         print("  agent API unreachable (node still POSTing / booting ISO) ...")
         time.sleep(15)
-    print("  Agent API up — ISO boot confirmed (one-time CD override consumed).")
+    if api_confirmed:
+        print("  Agent API up — ISO boot confirmed (one-time CD override consumed).")
+    else:
+        # The one-time VirtualCD boot may not have been honoured (node booted
+        # from disk instead) or the agent API is simply slow to come up.
+        # Pinning boot to disk is still the correct end state either way:
+        #   booted from disk -> keeps booting the installed system
+        #   slow ISO boot    -> media stays attached; next reboot re-pins disk
+        # Do NOT hard-fail here: a missing agent API must not leave the boot
+        # override unset, which would let the node re-boot the ISO and loop.
+        print(
+            f"  WARNING: node agent API did not answer within {wait_sec}s "
+            f"({url}) — ISO boot could not be confirmed via agent API. "
+            "Proceeding to pin boot to disk anyway (best-effort).",
+            flush=True,
+        )
     pw = resolve_password(args)
     _, _, system = connect(args.ip, args.user, pw)
     # Pin boots to disk for every later reboot.  Both are best-effort

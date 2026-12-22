@@ -13,6 +13,33 @@ spec:
     components:
     - name: siteconfig
       enabled: true
+    - name: app-lifecycle	
+      enabled: true
+    - name: cluster-lifecycle	
+      enabled: true	
+    - name: console
+      enabled: true	
+    - name: grc	
+      enabled: true	
+    - name: insights
+      enabled: false	
+    - name: multicluster-engine
+      enabled: true	
+    - name: multicluster-observability	
+      enabled: true	
+    - name: search	
+      enabled: true	    
+    - name: submariner-addon
+      enabled: true	
+    - name: volsync
+      enabled: true	
+    - name: cluster-backup
+      enabled: true	
+    - name: fine-grained-rbac	
+      enabled: false	
+    - name: cnv-mtv-integrations
+      enabled: false	
+        
 ---
 # Removed: multiclusterhub-operator-pull-secret for infra.5g-deployment.lab:8443.
 # This cluster's only local registry (192.168.1.22:5000) has no auth, and the

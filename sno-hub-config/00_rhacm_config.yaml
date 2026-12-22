@@ -23,8 +23,6 @@ spec:
       enabled: true	
     - name: insights
       enabled: false	
-    - name: multicluster-engine
-      enabled: true	
     - name: multicluster-observability	
       enabled: true	
     - name: search	

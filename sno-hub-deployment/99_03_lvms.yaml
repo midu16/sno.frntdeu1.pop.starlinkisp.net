@@ -21,7 +21,7 @@ metadata:
   name: lvms-operator
   namespace: openshift-storage
 spec:
-  installPlanApproval: Manual
+  installPlanApproval: Automatic
   name: lvms-operator
   source: redhat-operators
   sourceNamespace: openshift-marketplace

@@ -21,7 +21,7 @@ metadata:
   name: sriov-network-operator
   namespace: openshift-sriov-network-operator
 spec:
-  installPlanApproval: Manual
+  installPlanApproval: Automatic
   name: sriov-network-operator
   source: redhat-operators
   sourceNamespace: openshift-marketplace

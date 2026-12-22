@@ -36,7 +36,7 @@ metadata:
   name: lightspeed-operator
   namespace: openshift-lightspeed
 spec:
-  installPlanApproval: Manual
+  installPlanApproval: Automatic
   name: lightspeed-operator
   source: redhat-operators
   sourceNamespace: openshift-marketplace

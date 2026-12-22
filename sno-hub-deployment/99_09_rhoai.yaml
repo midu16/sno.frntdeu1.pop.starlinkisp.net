@@ -37,7 +37,7 @@ metadata:
   labels:
     operators.coreos.com/rhods-operator.redhat-ods-operator: ""
 spec:
-  installPlanApproval: Manual
+  installPlanApproval: Automatic
   name: rhods-operator
   source: redhat-operators
   sourceNamespace: openshift-marketplace

@@ -24,7 +24,7 @@ metadata:
   name: topology-aware-lifecycle-manager
   namespace: openshift-topology-aware-lifecycle-manager
 spec:
-  installPlanApproval: Manual
+  installPlanApproval: Automatic
   name: topology-aware-lifecycle-manager
   source: redhat-operators
   sourceNamespace: openshift-marketplace

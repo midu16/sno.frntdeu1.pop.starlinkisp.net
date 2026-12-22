@@ -3,6 +3,7 @@ kind: Kustomization
 commonAnnotations:
   argocd.argoproj.io/sync-options: SkipDryRunOnMissingResource=true
 resources:
+  - 00_namespace.yaml
   - 00_rhacm_config.yaml
   - 01_ai_config.yaml
   - 02_patch_provisioning.yaml

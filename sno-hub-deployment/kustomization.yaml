@@ -3,14 +3,14 @@ kind: Kustomization
 resources:
   - 99_02_logging.yaml
   - 99_03_lvms.yaml
-  - 99_04_ptp.yaml
-  - 99_05_sriov.yaml
+#  - 99_04_ptp.yaml
+#  - 99_05_sriov.yaml
   - 99_06_advanced-cluster-management.yaml
   - 99_07_minio.yaml
   - 99_07_minio_routes.yaml
-  - 99_08_lightspeed.yaml
+#  - 99_08_lightspeed.yaml
   - 99_09_rhoai.yaml
-  - 99_10_snr.yaml
+#  - 99_10_snr.yaml
   - 99_11_multicluster-engine.yaml
   - 99_13_topology-aware-lifecycle-manager.yaml
   - 99_15_openshift-cert-manager-operator.yaml

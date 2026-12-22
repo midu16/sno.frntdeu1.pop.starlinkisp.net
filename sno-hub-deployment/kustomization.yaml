@@ -13,4 +13,4 @@ resources:
 #  - 99_10_snr.yaml
   - 99_11_multicluster-engine.yaml
   - 99_13_topology-aware-lifecycle-manager.yaml
-  - 99_15_openshift-cert-manager-operator.yaml
+#  - 99_15_openshift-cert-manager-operator.yaml

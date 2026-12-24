@@ -9,7 +9,7 @@ controlPlane:
   name: master
   replicas: 1
 metadata:
-  name: sno
+  name: sno-hub
 networking:
   clusterNetwork:
   - cidr: 10.128.0.0/14

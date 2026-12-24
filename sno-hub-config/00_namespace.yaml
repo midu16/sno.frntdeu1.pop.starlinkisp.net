@@ -1,9 +1,5 @@
 ---
-apiVersion: v1
-kind: Namespace
-metadata:
-  annotations:
-    workload.openshift.io/allowed: management
-  labels:
-    openshift.io/cluster-monitoring: "true"
-  name: open-cluster-management-observability
+# NOTE: the open-cluster-management-observability namespace was removed along
+# with the MultiClusterObservability stack (see 00_rhacm_config.yaml). This
+# file intentionally declares no namespace now; it is kept as a placeholder
+# for future hub namespaces.

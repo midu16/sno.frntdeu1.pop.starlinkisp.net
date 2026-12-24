@@ -263,16 +263,23 @@ class TestCheckCommand:
 
 
 class TestPreflight:
+    # ensure_sshpass must be mocked: with check_command patched to False it
+    # takes the real install path (sudo dnf/apt) which blocks on a password
+    # prompt whenever the host sudo timestamp cache is cold — an environment
+    # dependent hang, not test logic.
+    @patch.object(idrac_sushy, "ensure_sshpass", return_value=True)
     @patch.object(idrac_sushy, "ensure_nmstatectl", return_value=True)
     @patch.object(idrac_sushy, "ensure_sushy", return_value=True)
     @patch.object(idrac_sushy, "check_command", return_value=True)
-    def test_all_ok(self, mock_check, mock_sushy, mock_nm, default_args):
+    def test_all_ok(self, mock_check, mock_sushy, mock_nm, mock_sshpass, default_args):
         idrac_sushy.cmd_preflight(default_args)
 
+    @patch.object(idrac_sushy, "ensure_sshpass", return_value=True)
     @patch.object(idrac_sushy, "ensure_nmstatectl", return_value=True)
     @patch.object(idrac_sushy, "ensure_sushy", return_value=True)
     @patch.object(idrac_sushy, "check_command", return_value=False)
-    def test_missing_tool_fails(self, mock_check, mock_sushy, mock_nm, default_args):
+    def test_missing_tool_fails(self, mock_check, mock_sushy, mock_nm, mock_sshpass,
+                                default_args):
         with pytest.raises(idrac_sushy.InstallerError, match="prerequisites"):
             idrac_sushy.cmd_preflight(default_args)
 
@@ -616,6 +623,15 @@ class TestVerifyISO:
 # ---------------------------------------------------------------------------
 
 class TestWaitInstall:
+    # Hermetic guards: the completion short-circuit must never leak onto the
+    # live network from unit tests.
+    @pytest.fixture(autouse=True)
+    def _no_live_probes(self):
+        with patch.object(idrac_sushy, "_cluster_api_ready", return_value=False), \
+             patch.object(idrac_sushy, "_cluster_operators_green", return_value=None), \
+             patch.object(idrac_sushy, "_ensure_kubeconfig_reachable", return_value=False):
+            yield
+
     @patch.object(idrac_sushy, "_eject_virtual_media_best_effort")
     @patch.object(idrac_sushy, "_run_wait_for_install_complete", return_value=(0, False))
     def test_wait_calls_installer(self, mock_run, mock_eject, default_args, tmp_path):
@@ -1060,6 +1076,62 @@ class TestPersistentBootDisk:
             idrac_sushy.set_persistent_boot_disk(system, persistent=True)
 
 
+class TestWaitInstallShortCircuit:
+    @patch.object(idrac_sushy, "_warn_kubeconfig_dns")
+    @patch.object(idrac_sushy, "_eject_virtual_media_best_effort")
+    @patch.object(idrac_sushy, "_cluster_operators_green", return_value=True)
+    @patch.object(idrac_sushy, "_cluster_api_ready", return_value=True)
+    @patch.object(idrac_sushy, "_run_wait_for_install_complete", return_value=(0, False))
+    def test_wait_short_circuits_when_installed(self, mock_run, mock_api, mock_green,
+                                                mock_eject, mock_dns, default_args, tmp_path):
+        # Settled clusters re-assert evaluation conditions the installer's
+        # strict sweep rejects; when the API serves and all operators are
+        # Available the wait step must declare completion directly.
+        installer = tmp_path / "openshift-install"
+        installer.touch()
+        workdir = tmp_path / "workdir"
+        (workdir / "auth").mkdir(parents=True)
+        (workdir / "auth" / "kubeconfig").write_text(
+            "apiVersion: v1\nclusters:\n- cluster:\n    server: https://192.168.1.133:6443\n"
+        )
+        default_args.installer = str(installer)
+        default_args.workdir = str(workdir)
+
+        idrac_sushy.cmd_wait_install(default_args)
+        mock_run.assert_not_called()          # no wait-for subprocess at all
+        mock_eject.assert_called_once()       # media still ejected
+
+
+class TestEnsureKubeconfigReachable:
+    def test_rewrites_unresolvable_fqdn_to_ip(self, default_args, tmp_path):
+        kc = tmp_path / "kubeconfig"
+        kc.write_text(
+            "apiVersion: v1\nclusters:\n- cluster:\n"
+            "    server: https://api.sno-hub.frntdeu1.pop.starlinkisp.net:6443\n"
+            "    certificate-authority-data: Zm9v\n"
+        )
+        with patch.object(idrac_sushy.socket, "gethostbyname", side_effect=OSError("nx")):
+            changed = idrac_sushy._ensure_kubeconfig_reachable(kc, default_args)
+        assert changed is True
+        text = kc.read_text()
+        assert "server: https://192.168.1.133:6443" in text
+        assert "insecure-skip-tls-verify: true" in text
+        assert "certificate-authority-data" not in text
+        assert kc.with_suffix(".kubeconfig.bak-fqdn").exists() or \
+            (tmp_path / "kubeconfig.bak-fqdn").exists()
+
+    def test_noop_when_fqdn_resolves(self, default_args, tmp_path):
+        kc = tmp_path / "kubeconfig"
+        kc.write_text(
+            "apiVersion: v1\nclusters:\n- cluster:\n"
+            "    server: https://api.sno-hub.frntdeu1.pop.starlinkisp.net:6443\n"
+        )
+        with patch.object(idrac_sushy.socket, "gethostbyname", return_value="192.168.1.133"):
+            changed = idrac_sushy._ensure_kubeconfig_reachable(kc, default_args)
+        assert changed is False
+        assert "api.sno-hub.frntdeu1" in kc.read_text()
+
+
 class TestBootDiskAfterISO:
     def _opener(self, status=200, side_effect=None):
         resp = MagicMock()
@@ -1079,7 +1151,8 @@ class TestBootDiskAfterISO:
         system.boot.enabled = "Continuous"
         system.boot.target = "BootSource.HDD"
         system.boot.boot_order = ["HardDisk.List.1-1", "Optical.iDRACVirtual.1-1"]
-        with patch.object(idrac_sushy.urllib.request, "build_opener", return_value=opener), \
+        with patch.object(idrac_sushy, "_cluster_api_ready", return_value=False), \
+             patch.object(idrac_sushy.urllib.request, "build_opener", return_value=opener), \
              patch.object(idrac_sushy, "connect",
                           return_value=(MagicMock(), MagicMock(), system)):
             idrac_sushy.cmd_set_boot_disk_after_iso(default_args)

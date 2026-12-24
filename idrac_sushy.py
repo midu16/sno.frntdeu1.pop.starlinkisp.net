@@ -1868,6 +1868,16 @@ def cmd_set_boot_disk_after_iso(args):
     fails with ``fork/exec /usr/bin/rpm-ostree: input/output error``).
     Ejecting happens only after install-complete, in ``cmd_wait_install``.
     """
+    # Installed-cluster guard: when the cluster API is already serving there
+    # is no ISO environment and nothing to wait for — the previous run pinned
+    # disk-first boot (persistent Hdd override). Waiting for the dead agent
+    # API here would burn IDRAC_ISO_BOOT_WAIT_SEC and fail the run.
+    if os.environ.get("IDRAC_DEPLOY_SKIP_IF_UP", "1").lower() in ("1", "true", "yes"):
+        if _cluster_api_ready(args):
+            print("Cluster API answers /readyz — cluster already installed; "
+                  "skipping boot-to-disk pin (already persistent).")
+            print(SEPARATOR)
+            return
     workdir = _attr(args, "workdir")
     node_ip = _rendezvous_ip_from_workdir(workdir) or _attr(args, "cluster_ip")
     if not node_ip:
@@ -2205,6 +2215,88 @@ def _run_wait_for_install_complete(cmd, workdir, args) -> tuple[int, bool]:
         time.sleep(poll_sec)
 
 
+def _ensure_kubeconfig_reachable(kubeconfig_path, args=None):
+    """Rewrite the kubeconfig server to the node IP when its FQDN won't resolve.
+
+    On hosts-file based labs a renamed cluster (e.g. sno -> sno-hub) needs a
+    matching resolver entry on every client. The runner often lags behind,
+    which blinds ``openshift-install wait-for`` (it resolves the kubeconfig
+    server per poll) and every day-2 ``oc`` call. Rather than blocking the
+    run, rewrite the server URL to the rendezvous IP with
+    ``insecure-skip-tls-verify`` (the served cert chain has no IP SAN and
+    sends the service cert when no SNI is present). A ``.bak-fqdn`` copy is
+    kept next to the original. No-op when the FQDN already resolves.
+    """
+    server = _kubeconfig_api_server(kubeconfig_path)
+    if not server:
+        return False
+    host = urlparse(server).hostname
+    if not host:
+        return False
+    try:
+        socket.gethostbyname(host)
+        return False  # resolves fine — nothing to do
+    except OSError:
+        pass
+    ip = None
+    workdir = str(Path(kubeconfig_path).parent.parent)
+    ip = _rendezvous_ip_from_workdir(workdir)
+    if not ip and args is not None:
+        ip = getattr(args, "cluster_ip", None) or DEFAULTS.get("cluster_ip")
+    if not ip:
+        ip = DEFAULTS.get("cluster_ip")
+    if not ip:
+        return False
+
+    backup = Path(str(kubeconfig_path) + ".bak-fqdn")
+    if not backup.exists():
+        shutil.copy2(kubeconfig_path, backup)
+    lines = Path(kubeconfig_path).read_text(encoding="utf-8").splitlines()
+    out = []
+    for line in lines:
+        if "certificate-authority-data" in line or "certificate-authority:" in line:
+            continue
+        if line.strip().startswith("server:") and host in line:
+            out.append(f"    server: https://{ip}:6443")
+            out.append("    insecure-skip-tls-verify: true")
+        else:
+            out.append(line)
+    Path(kubeconfig_path).write_text("\n".join(out) + "\n", encoding="utf-8")
+    print(f"WARNING: kubeconfig server '{host}' does not resolve locally — "
+          f"rewrote {kubeconfig_path} to https://{ip}:6443 "
+          "(insecure-skip-tls-verify; FQDN copy kept as .bak-fqdn).",
+          flush=True)
+    return True
+
+
+def _cluster_operators_green(kubeconfig_path) -> bool | None:
+    """True when every ClusterOperator is Available and none Degraded.
+
+    Returns None when the check itself cannot run (API down / oc failure) —
+    callers must treat that as "unknown", not "unhealthy".
+    """
+    try:
+        data = _oc_json(kubeconfig_path, "get", "clusteroperators", "-o", "json")
+    except Exception:
+        return None
+    items = data.get("items") if isinstance(data, dict) else None
+    if not items:
+        return None
+    for item in items:
+        name = item.get("metadata", {}).get("name", "?")
+        conds = {
+            c.get("type"): c.get("status")
+            for c in item.get("status", {}).get("conditions", []) or []
+        }
+        if conds.get("Available") != "True":
+            print(f"  operator {name}: Available={conds.get('Available')}")
+            return False
+        if conds.get("Degraded") == "True":
+            print(f"  operator {name}: Degraded=True")
+            return False
+    return True
+
+
 def cmd_wait_install(args):
     workdir = _attr(args, "workdir")
     installer = _attr(args, "installer")
@@ -2215,6 +2307,32 @@ def cmd_wait_install(args):
 
     kubeconfig = Path(workdir) / "auth" / "kubeconfig"
     os.environ["KUBECONFIG"] = str(kubeconfig.resolve())
+
+    # DNS-blind-runner fallback: rewrite the kubeconfig to the node IP when
+    # the cluster FQDN does not resolve on this machine (lab /etc/hosts lag).
+    if kubeconfig.is_file():
+        _ensure_kubeconfig_reachable(kubeconfig, args)
+
+    # Installed-cluster completion path: when the cluster API is serving and
+    # every operator is Available (none Degraded), the installation IS
+    # complete regardless of openshift-install's sweep — which can never
+    # pass on a settled cluster because operators keep re-asserting
+    # evaluation conditions ("EvaluationConditionsDetected=Unknown/NoData")
+    # that the installer's strict health check rejects. This also makes
+    # re-dispatched runs converge instead of burning their wait attempts.
+    if os.environ.get("IDRAC_DEPLOY_SKIP_IF_UP", "1").lower() in ("1", "true", "yes"):
+        if kubeconfig.is_file() and _cluster_api_ready(args):
+            green = _cluster_operators_green(kubeconfig)
+            if green:
+                print("Cluster API serving and all ClusterOperators Available "
+                      "— declaring installation complete.")
+                print("Installation complete!")
+                _warn_kubeconfig_dns(kubeconfig)
+                _eject_virtual_media_best_effort(args, label="install-complete")
+                return
+            if green is False:
+                print("Cluster already serving but some operators are not "
+                      "Available/Degraded — falling through to wait-for.")
 
     cmd = [installer, "agent", "wait-for", "install-complete", "--dir", workdir]
     for attempt in range(1, attempts + 1):

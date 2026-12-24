@@ -61,6 +61,40 @@ Install step **`Pin boot to disk (after ISO boot)`**
 `cmd_deploy` clears the persistent override before applying its
 one-time VirtualCD boot, so the ISO boot of the next run is unaffected.
 
+## Re-installs cannot boot the ISO (disk-first order + ForceRestart)
+
+Observed 2026-12-24 when re-running the install over the installed hub:
+
+- After the first successful install the persistent boot order is
+  **disk-first** (`set_boot_order_disk_first`), so re-installs cannot rely
+  on the boot order to pick up the attached VirtualCD.
+- The standard Redfish one-time override (`BootSourceOverrideTarget=Cd`)
+  is **ignored at boot** by this iDRAC (reads back OK, boots the disk).
+- `ForceRestart` is ALSO ignored for staged `ServerBoot.1#BootOnce`
+  imports: the warm reset boots the disk-first order. The one-time CD
+  boot is honoured on the **power-ON transition only**.
+
+Fix (wired into `cmd_deploy`, 2026-12-24):
+
+1. `import_one_time_virtualcd_boot(manager)` — OEM
+   `EID_674_Manager.ImportSystemConfiguration` with an `ImportBuffer` SCP
+   (`ServerBoot.1#BootOnce=Enabled` + `ServerBoot.1#FirstBootDevice=VCD-DVD`,
+   compact XML, no insignificant whitespace). The iDRAC intermittently
+   rejects imports ("Unable to import the SCP from the network share");
+   the helper retries and verifies the job message.
+2. `power_cycle_for_boot_once(system)` — `ForceOff` → bounded OFF poll →
+   `On`, so the staged BootOnce applies. `IDRAC_POWER_OFF_TIMEOUT_SEC` /
+   `IDRAC_POWER_OFF_POLL_SEC` / `IDRAC_POWER_CYCLE_GAP_SEC` tune it.
+3. Idempotency guards at the top of `cmd_deploy` (disable with
+   `IDRAC_DEPLOY_SKIP_IF_UP=0`): skip the whole boot dance when the
+   cluster API answers `/readyz` (installed) or the agent API answers on
+   `:8090` (install already running) — prevents the ISO from booting over
+   a live/in-progress install on re-dispatched runs.
+4. `cmd_wait_install` warns when the kubeconfig server hostname does not
+   resolve on the runner (renamed clusters need a new /etc/hosts entry;
+   the installer's own probes fall back to the node IP, day-2 `oc` calls
+   do not).
+
 ## Live recovery (already-running cycle)
 
 If a cycle is mid-install with the ISO still attached and the node

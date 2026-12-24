@@ -279,6 +279,33 @@ def _rendezvous_ip_from_workdir(workdir) -> str | None:
     return match.group(1).strip().strip("\"'")
 
 
+def _warn_kubeconfig_dns(kubeconfig_path):
+    """Warn loudly when the kubeconfig server hostname does not resolve locally.
+
+    Day-2 tooling (``oc --kubeconfig``) resolves the server hostname; on
+    hosts-file based labs a renamed cluster needs the new api.<name> entry
+    added to /etc/hosts before those steps work. The installer's own probes
+    fall back to the rendezvous IP, so this only bites the day-2 scripts.
+    """
+    server = _kubeconfig_api_server(kubeconfig_path)
+    if not server:
+        return
+    host = urlparse(server).hostname
+    if not host:
+        return
+    try:
+        socket.gethostbyname(host)
+    except OSError:
+        ip = DEFAULTS.get("cluster_ip", "<node-ip>")
+        print(f"WARNING: kubeconfig server hostname '{host}' does not resolve "
+              "on this machine.", flush=True)
+        print(f"Day-2 steps using oc will fail until it resolves. Add to "
+              "/etc/hosts (needs root):", flush=True)
+        print(f"    {ip} {host} "
+              f"api-int.{host.split('.', 1)[1] if '.' in host else ''}".rstrip(),
+              flush=True)
+
+
 def _api_probe_targets(kubeconfig_path, workdir=None, args=None) -> list[str]:
     """HTTPS API base URLs to probe (kubeconfig server first, then node IP)."""
     targets = []
@@ -1514,6 +1541,147 @@ def require_cd(manager):
     return cd
 
 
+def _deploy_node_ip(args):
+    """Best-effort rendezvous IP for readiness probes."""
+    return (
+        getattr(args, "cluster_ip", None)
+        or os.environ.get("CLUSTER_IP")
+        or DEFAULTS.get("cluster_ip")
+    )
+
+
+def _cluster_api_ready(args) -> bool:
+    """True if the cluster kube-apiserver answers /readyz with 200 (installed)."""
+    ip = _deploy_node_ip(args)
+    if not ip:
+        return False
+    ctx = ssl._create_unverified_context()
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=ctx))
+    try:
+        with opener.open(f"https://{ip}:6443/readyz", timeout=10) as resp:
+            return getattr(resp, "status", 200) == 200
+    except Exception:
+        return False
+
+
+def import_one_time_virtualcd_boot(manager, attempts=3, backoff_sec=10):
+    """Stage a ONE-TIME VirtualCD boot via the Dell OEM SCP import.
+
+    Why: this iDRAC (R630, fw 2.83) ignores the standard Redfish boot
+    override at boot time (BootSourceOverrideTarget reads back OK but the
+    next boot uses the persistent order — disk first after a prior install
+    pinned it). The OEM ImportSystemConfiguration channel with
+    ServerBoot.1#BootOnce=Enabled + ServerBoot.1#FirstBootDevice=VCD-DVD is
+    the one that works, and it is applied on the NEXT POWER-ON transition
+    only — a warm ForceRestart is not honoured either (observed live twice
+    on 2026-12-24; the same Off->On cycle boots the VirtualCD reliably).
+
+    Verifies the resulting iDRAC import job reports success and retries a
+    few times: the Lifecycle Controller intermittently rejects imports
+    ("Unable to import the SCP from the network share") and a retry heals.
+    """
+    from sushy_oem_idrac import asynchronous  # lazy: preflight ensures availability
+
+    oem = manager.get_oem_extension("Dell")
+    uri = oem.import_system_configuration_uri
+    if not uri:
+        raise InstallerError("iDRAC OEM ImportSystemConfiguration action not found")
+    fqdd = getattr(manager, "identity", None) or "iDRAC.Embedded.1"
+    # NOTE: iDRAC fails the import if this XML carries insignificant whitespace.
+    scp = (
+        f'<SystemConfiguration><Component FQDD="{fqdd}">'
+        '<Attribute Name="ServerBoot.1#BootOnce">Enabled</Attribute>'
+        '<Attribute Name="ServerBoot.1#FirstBootDevice">VCD-DVD</Attribute>'
+        '</Component></SystemConfiguration>'
+    )
+    payload = {"ShareParameters": {"Target": "ALL"}, "ImportBuffer": scp}
+
+    last_err = None
+    for attempt in range(1, attempts + 1):
+        msg = ""
+        try:
+            response = asynchronous.http_call(
+                oem._conn, "post", uri, data=payload, sushy_task_poll_period=2)
+            # http_call polls the returned task to completion. Verify the
+            # matching iDRAC job (same JID namespace as the task) succeeded.
+            task_id = None
+            if isinstance(response, dict):
+                task_id = response.get("Id")
+            if task_id:
+                try:
+                    job = oem._conn.get(
+                        f"/redfish/v1/Managers/{manager.identity}/Jobs/{task_id}")
+                    j = job.json() if hasattr(job, "json") else (
+                        job if isinstance(job, dict) else {})
+                    msg = str(j.get("Message", ""))
+                except Exception as e:
+                    print(f"  Job verification skipped ({e}); task completed.")
+            low = msg.lower()
+            if ("unable" in low or "failed" in low or "error" in low
+                    or "timed out" in low):
+                last_err = f"import job did not succeed: {msg}"
+            elif "successfully" in low or not msg:
+                print(f"  One-time VirtualCD boot staged "
+                      f"(attempt {attempt}; job: {msg or 'task completed'}).")
+                return
+            else:
+                print(f"  One-time VirtualCD boot staged (job: {msg}).")
+                return
+        except Exception as e:
+            last_err = str(e)
+        print(f"  Import attempt {attempt}/{attempts} failed: {last_err}; "
+              f"retrying in {backoff_sec}s ...")
+        time.sleep(backoff_sec)
+    raise InstallerError(
+        f"Failed to stage one-time VirtualCD boot via OEM SCP import: {last_err}")
+
+
+def _power_state_of(system):
+    system.invalidate()
+    system.refresh(force=False)
+    return system.power_state
+
+
+def power_cycle_for_boot_once(system):
+    """Power-cycle OFF -> ON so the staged one-time VirtualCD boot applies.
+
+    BootOnce (and any pending BIOS config jobs) are honoured on the
+    power-ON transition only. A warm ForceRestart boots the persistent
+    (disk-first) order instead — observed live on 2026-12-24 — so the
+    deploy must cycle power, not restart.
+    """
+    sushy = _get_sushy()
+    off_timeout = int(os.environ.get("IDRAC_POWER_OFF_TIMEOUT_SEC", "300") or 300)
+    poll_sec = int(os.environ.get("IDRAC_POWER_OFF_POLL_SEC", "10") or 10)
+    gap_sec = int(os.environ.get("IDRAC_POWER_CYCLE_GAP_SEC", "10") or 10)
+
+    if _power_state_of(system) == sushy.SYSTEM_POWER_STATE_ON:
+        print("Powering OFF (one-time VirtualCD boot applies on power-ON) ...")
+        system.reset_system(sushy.RESET_TYPE_FORCE_OFF)
+        max_polls = max(1, off_timeout // poll_sec)
+        for n in range(1, max_polls + 1):
+            state = _power_state_of(system)
+            if state == sushy.SYSTEM_POWER_STATE_OFF:
+                break
+            print(f"  [{n}] waiting for OFF, state: {state}")
+            time.sleep(poll_sec)
+        else:
+            raise InstallerError(
+                f"Timeout ({off_timeout}s) waiting for power OFF "
+                "before the VirtualCD boot cycle")
+        time.sleep(gap_sec)
+
+    print("Powering ON (next boot honours the staged one-time VirtualCD) ...")
+    try:
+        system.reset_system(sushy.RESET_TYPE_ON)
+    except sushy.exceptions.HTTPError as e:
+        if getattr(e, "status_code", None) == 409:
+            print("  Power-on rejected (already ON); continuing.")
+        else:
+            raise
+
+
 def insert_virtual_media(cd, iso_url):
     """Mount ISO from HTTP URL on VirtualCD; raise InstallerError with Redfish details on failure."""
     sushy = _get_sushy()
@@ -1821,10 +1989,26 @@ def cmd_wait_power_on(args):
 
 
 def cmd_deploy(args):
-    """Full iDRAC deploy cycle: eject -> insert -> set-boot-cd -> restart -> wait."""
+    """Full iDRAC deploy cycle: eject -> insert -> one-time VirtualCD -> power-cycle -> wait."""
     sushy = _get_sushy()
     pw = resolve_password(args)
     iso_url = args.iso_url
+
+    # Idempotency guards: never re-run the boot dance against a node that is
+    # already installing (agent ISO API up) or already installed (cluster API
+    # serving). This keeps re-dispatched runs from booting the ISO over a
+    # live/in-progress install (the documented reinstall-loop failure mode).
+    if os.environ.get("IDRAC_DEPLOY_SKIP_IF_UP", "1").lower() in ("1", "true", "yes"):
+        if _cluster_api_ready(args):
+            print("Cluster API answers /readyz — cluster already installed; "
+                  "skipping iDRAC deploy.")
+            print(SEPARATOR)
+            return
+        if _agent_api_up(_attr(args, "workdir"), args):
+            print("Agent ISO API answers on :8090 — install already in progress; "
+                  "skipping iDRAC deploy.")
+            print(SEPARATOR)
+            return
 
     print(SEPARATOR)
     print(f"Connecting to iDRAC at {args.ip} ...")
@@ -1881,51 +2065,33 @@ def cmd_deploy(args):
     print("Setting one-time boot to VirtualCD ...")
     # Clear the persistent Hdd override left behind by the previous run so
     # the one-time VirtualCD boot below is the effective next-boot device
-    # (best effort: if the OEM one-time boot overwrites the override field
-    # anyway, or there is none, this is a no-op).
+    # (best effort; the OEM BootOnce import overwrites the field anyway).
     try:
         set_persistent_boot_disk(system, persistent=False)
         print("  Cleared persistent boot override.")
     except Exception as e:
         print(f"  Persistent boot override clear skipped: {e}")
-    oem = manager.get_oem_extension("Dell")
-    try:
-        oem.set_virtual_boot_device(sushy.VIRTUAL_MEDIA_CD, persistent=False, manager=manager)
-    except Exception as e:
-        raise InstallerError(
-            f"Failed to set one-time boot to VirtualCD via iDRAC OEM extension: {e}"
-        )
-    print("  Boot device set via Dell OEM Redfish extension.")
+    # OEM SCP import (ServerBoot.1#BootOnce=Enabled + FirstBootDevice=VCD-DVD):
+    # the standard Redfish boot override is NOT honoured by this iDRAC at
+    # boot time — the OEM channel is the only one that works for VirtualCD.
+    import_one_time_virtualcd_boot(manager)
     print(SEPARATOR)
 
     _timing_pause(
-        "after boot order set (before ForceRestart)",
+        "after boot order set (before power cycle)",
         "IDRAC_DEPLOY_BEFORE_RESTART_SEC",
         10,
     )
 
-    # 4 — Force restart. Always use ForceRestart: the one-time boot device
-    # (VirtualCD) set above must be honoured on the very next boot. Using
-    # PowerOn instead of ForceRestart on some iDRAC firmware versions does not
-    # honour the one-time boot device, causing the node to boot from disk
-    # instead of the attached agent ISO.
-    print("Restarting server (ForceRestart) ...")
-    system.invalidate()
-    system.refresh(force=False)
-    try:
-        system.reset_system(sushy.RESET_TYPE_FORCE_RESTART)
-    except sushy.exceptions.HTTPError as e:
-        # iDRAC returns HTTP 409 "Server is already powered OFF" when a
-        # ForceRestart is issued to a node that is down; in that case just
-        # confirm the node is (or can be) powered on via the poll below.
-        # sushy's HTTPError exposes status_code directly (no .response).
-        if getattr(e, "status_code", None) == 409:
-            print("  Restart rejected (node off); will start via PowerOn poll.")
-            system.reset_system(sushy.RESET_TYPE_ON)
-        else:
-            raise
+    # 4 — Power cycle OFF -> ON. The staged one-time VirtualCD boot (and any
+    # pending BIOS config jobs) are honoured on the power-ON transition only;
+    # a warm ForceRestart is NOT honoured and boots the persistent disk-first
+    # order instead (observed live on 2026-12-24: two consecutive disk boots
+    # after ForceRestart with BootOnce=VCD-DVD staged; the Off->On cycle
+    # booted the VirtualCD immediately after).
+    power_cycle_for_boot_once(system)
     print("  Boot command sent.")
-    _timing_pause("after ForceRestart before polling power", "IDRAC_DEPLOY_AFTER_RESTART_SEC", 30)
+    _timing_pause("after power-on before polling power", "IDRAC_DEPLOY_AFTER_RESTART_SEC", 30)
 
     # 5 — Wait for power-on
     print("Waiting for server to power ON ...")
@@ -2065,6 +2231,7 @@ def cmd_wait_install(args):
         rc, stale_cluster = _run_wait_for_install_complete(cmd, workdir, args)
         if rc == 0 and not stale_cluster:
             print("Installation complete!")
+            _warn_kubeconfig_dns(kubeconfig)
             # Safe to detach now: image write + post-install reboot are
             # done, so no live-ISO loop reads remain.  Best-effort.
             _eject_virtual_media_best_effort(args, label="install-complete")
@@ -2171,7 +2338,7 @@ def cmd_install(args):
         ("Build agent ISO", cmd_build_iso),
         ("Copy ISO to webcache", cmd_copy_iso),
         ("Verify ISO signature on webcache", cmd_verify_iso),
-        ("iDRAC deploy (eject -> insert -> boot -> restart -> wait)", cmd_deploy),
+        ("iDRAC deploy (eject -> insert -> one-time VirtualCD -> power-cycle)", cmd_deploy),
         ("Pin boot to disk (after ISO boot)", cmd_set_boot_disk_after_iso),
         ("Wait for install-complete", cmd_wait_install_maybe_remediate),
     ]

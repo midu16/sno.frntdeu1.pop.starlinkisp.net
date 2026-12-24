@@ -111,6 +111,7 @@ def mock_sushy():
     mock.VIRTUAL_MEDIA_CD = "CD"
     mock.VIRTUAL_MEDIA_HDD = "HDD"
     mock.SYSTEM_POWER_STATE_ON = "On"
+    mock.SYSTEM_POWER_STATE_OFF = "Off"
     mock.RESET_TYPE_FORCE_RESTART = "ForceRestart"
     mock.RESET_TYPE_ON = "On"
     mock.RESET_TYPE_FORCE_OFF = "ForceOff"
@@ -1227,28 +1228,75 @@ class TestIDRACWaitPowerOn:
 
 
 class TestIDRACDeploy:
+    def _run_deploy(self, args, mock_idrac):
+        """Run cmd_deploy with hermetic patches for the boot orchestration.
+
+        - readiness probes return False (never leak to a live network)
+        - the OEM SCP import is mocked (its unit tests cover the real call)
+        """
+        with patch.object(idrac_sushy, "_get_sushy", return_value=mock_idrac["sushy"]), \
+             patch.object(idrac_sushy, "connect",
+                          return_value=(mock_idrac["root"], mock_idrac["manager"],
+                                        mock_idrac["system"])), \
+             patch.object(idrac_sushy, "_cluster_api_ready", return_value=False), \
+             patch.object(idrac_sushy, "_agent_api_up", return_value=False), \
+             patch.object(idrac_sushy, "import_one_time_virtualcd_boot") as mock_import:
+            idrac_sushy.cmd_deploy(args)
+            return mock_import
+
+    @staticmethod
+    def _simulate_power_transition(system):
+        """reset_system side effect: ForceOff flips state Off, On flips On."""
+        def _reset(reset_type):
+            if reset_type == "ForceOff":
+                system.power_state = "Off"
+            elif reset_type == "On":
+                system.power_state = "On"
+        return _reset
+
     @patch("time.sleep")
     def test_full_deploy_cycle(self, mock_sleep, mock_idrac, default_args):
         default_args.iso_url = "http://192.168.1.22:8080/OSs/agent.x86_64.iso"
-        with patch.object(idrac_sushy, "_get_sushy", return_value=mock_idrac["sushy"]):
-            with patch.object(idrac_sushy, "connect",
-                              return_value=(mock_idrac["root"], mock_idrac["manager"], mock_idrac["system"])):
-                idrac_sushy.cmd_deploy(default_args)
+        system = mock_idrac["system"]
+        system.reset_system.side_effect = self._simulate_power_transition(system)
+
+        mock_import = self._run_deploy(default_args, mock_idrac)
 
         mock_idrac["cd_device"].eject_media.assert_called_once()
         mock_idrac["cd_device"].insert_media.assert_called_once_with(default_args.iso_url)
-        mock_idrac["oem"].set_virtual_boot_device.assert_called_once()
-        mock_idrac["system"].reset_system.assert_called_once_with("ForceRestart")
+        mock_import.assert_called_once_with(mock_idrac["manager"])
+        calls = [c[0][0] for c in system.reset_system.call_args_list]
+        # Power cycle, not a warm restart: BootOnce applies on power-ON only.
+        assert calls == ["ForceOff", "On"]
+
+    @patch("time.sleep")
+    def test_deploy_skips_when_cluster_already_installed(self, mock_sleep, mock_idrac, default_args):
+        default_args.iso_url = "http://192.168.1.22:8080/OSs/agent.x86_64.iso"
+        with patch.object(idrac_sushy, "_get_sushy", return_value=mock_idrac["sushy"]), \
+             patch.object(idrac_sushy, "connect") as mock_connect, \
+             patch.object(idrac_sushy, "_cluster_api_ready", return_value=True), \
+             patch.object(idrac_sushy, "_agent_api_up", return_value=False):
+            idrac_sushy.cmd_deploy(default_args)
+        mock_connect.assert_not_called()
+        mock_idrac["cd_device"].eject_media.assert_not_called()
+
+    @patch("time.sleep")
+    def test_deploy_skips_when_agent_iso_already_running(self, mock_sleep, mock_idrac, default_args):
+        default_args.iso_url = "http://192.168.1.22:8080/OSs/agent.x86_64.iso"
+        with patch.object(idrac_sushy, "_get_sushy", return_value=mock_idrac["sushy"]), \
+             patch.object(idrac_sushy, "connect") as mock_connect, \
+             patch.object(idrac_sushy, "_cluster_api_ready", return_value=False), \
+             patch.object(idrac_sushy, "_agent_api_up", return_value=True):
+            idrac_sushy.cmd_deploy(default_args)
+        mock_connect.assert_not_called()
+        mock_idrac["cd_device"].eject_media.assert_not_called()
 
     @patch("time.sleep")
     def test_deploy_timeout_raises(self, mock_sleep, mock_idrac, default_args):
         default_args.iso_url = "http://192.168.1.22:8080/OSs/agent.x86_64.iso"
         mock_idrac["system"].power_state = "Off"
-        with patch.object(idrac_sushy, "_get_sushy", return_value=mock_idrac["sushy"]):
-            with patch.object(idrac_sushy, "connect",
-                              return_value=(mock_idrac["root"], mock_idrac["manager"], mock_idrac["system"])):
-                with pytest.raises(idrac_sushy.InstallerError, match="Timeout"):
-                    idrac_sushy.cmd_deploy(default_args)
+        with pytest.raises(idrac_sushy.InstallerError, match="Timeout"):
+            self._run_deploy(default_args, mock_idrac)
 
     @patch("time.sleep")
     def test_deploy_polls_until_media_inserted(self, mock_sleep, mock_idrac, default_args):
@@ -1256,6 +1304,9 @@ class TestIDRACDeploy:
         # on the second refresh. Deploy must poll, not abort on first check.
         default_args.iso_url = "http://192.168.1.22:8080/OSs/agent.x86_64.iso"
         cd = mock_idrac["cd_device"]
+        system = mock_idrac["system"]
+        system.power_state = "Off"
+        system.reset_system.side_effect = self._simulate_power_transition(system)
         states = iter([False, True])
         cd.inserted = False
 
@@ -1263,12 +1314,10 @@ class TestIDRACDeploy:
             cd.inserted = next(states)
 
         cd.refresh.side_effect = _refresh
-        with patch.object(idrac_sushy, "_get_sushy", return_value=mock_idrac["sushy"]):
-            with patch.object(idrac_sushy, "connect",
-                              return_value=(mock_idrac["root"], mock_idrac["manager"], mock_idrac["system"])):
-                with patch.dict(os.environ, {"IDRAC_DEPLOY_INSERT_VERIFY_SEC": "60"}, clear=False):
-                    idrac_sushy.cmd_deploy(default_args)
-        mock_idrac["system"].reset_system.assert_called_once_with("ForceRestart")
+        with patch.dict(os.environ, {"IDRAC_DEPLOY_INSERT_VERIFY_SEC": "60"}, clear=False):
+            self._run_deploy(default_args, mock_idrac)
+        calls = [c[0][0] for c in system.reset_system.call_args_list]
+        assert calls == ["On"]  # already OFF: only the power-ON half runs
 
     @patch("time.sleep")
     def test_deploy_media_never_inserted_raises(self, mock_sleep, mock_idrac, default_args):
@@ -1276,32 +1325,70 @@ class TestIDRACDeploy:
         cd = mock_idrac["cd_device"]
         cd.insert_media.side_effect = None  # mount "succeeds" but flag never flips
         cd.inserted = False
-        with patch.object(idrac_sushy, "_get_sushy", return_value=mock_idrac["sushy"]):
-            with patch.object(idrac_sushy, "connect",
-                              return_value=(mock_idrac["root"], mock_idrac["manager"], mock_idrac["system"])):
-                with patch.dict(os.environ, {"IDRAC_DEPLOY_INSERT_VERIFY_SEC": "0"}, clear=False):
-                    with pytest.raises(idrac_sushy.InstallerError, match="not inserted"):
-                        idrac_sushy.cmd_deploy(default_args)
+        with patch.dict(os.environ, {"IDRAC_DEPLOY_INSERT_VERIFY_SEC": "0"}, clear=False):
+            with pytest.raises(idrac_sushy.InstallerError, match="not inserted"):
+                self._run_deploy(default_args, mock_idrac)
 
     @patch("time.sleep")
-    def test_deploy_force_restart_409_falls_back_to_power_on(self, mock_sleep, mock_idrac, default_args):
-        # iDRAC answers 409 "Server is already powered OFF" for ForceRestart
-        # on a down node. sushy's HTTPError carries status_code directly
-        # (no .response attribute) — the 409 must be detected and followed
-        # by RESET_TYPE_ON instead of crashing with AttributeError.
+    def test_deploy_power_on_409_tolerated(self, mock_sleep, mock_idrac, default_args):
+        # iDRAC answers 409 "Server is already powered ON" occasionally; the
+        # power cycle must tolerate it and fall through to the ON poll.
         default_args.iso_url = "http://192.168.1.22:8080/OSs/agent.x86_64.iso"
         mock_idrac["system"].power_state = "Off"
         err = mock_idrac["sushy"].exceptions.HTTPError(409)
-        mock_idrac["system"].reset_system.side_effect = [err, None]
-        with patch.object(idrac_sushy, "_get_sushy", return_value=mock_idrac["sushy"]):
-            with patch.object(idrac_sushy, "connect",
-                              return_value=(mock_idrac["root"], mock_idrac["manager"], mock_idrac["system"])):
-                default_args.attempts = 2
-                default_args.interval = 0
-                with pytest.raises(idrac_sushy.InstallerError, match="Timeout"):
-                    idrac_sushy.cmd_deploy(default_args)
+        mock_idrac["system"].reset_system.side_effect = [err]
+        with pytest.raises(idrac_sushy.InstallerError, match="Timeout"):
+            self._run_deploy(default_args, mock_idrac)
         calls = [c[0][0] for c in mock_idrac["system"].reset_system.call_args_list]
-        assert calls == ["ForceRestart", "On"]
+        assert calls == ["On"]
+
+    @patch("time.sleep")
+    def test_power_cycle_off_poll_timeout_raises(self, mock_sleep, mock_idrac):
+        # Host stays ON after ForceOff (stuck relay): the bounded OFF poll
+        # must raise instead of looping forever.
+        system = mock_idrac["system"]
+        with patch.object(idrac_sushy, "_get_sushy", return_value=mock_idrac["sushy"]), \
+             patch.dict(os.environ, {"IDRAC_POWER_OFF_TIMEOUT_SEC": "20",
+                                     "IDRAC_POWER_OFF_POLL_SEC": "10"}, clear=False):
+            with pytest.raises(idrac_sushy.InstallerError, match="power OFF"):
+                idrac_sushy.power_cycle_for_boot_once(system)
+        system.reset_system.assert_called_once_with("ForceOff")
+
+    @patch("time.sleep")
+    def test_import_one_time_virtualcd_boot_success(self, mock_sleep, mock_idrac):
+        manager = mock_idrac["manager"]
+        oem = mock_idrac["oem"]
+        manager.identity = "iDRAC.Embedded.1"
+        job_resp = MagicMock()
+        job_resp.json.return_value = {
+            "Message": "Successfully imported and applied Server Configuration Profile."}
+        oem._conn.get.return_value = job_resp
+        with patch("sushy_oem_idrac.asynchronous.http_call",
+                   return_value={"Id": "JID_981434281070"}) as mock_http:
+            idrac_sushy.import_one_time_virtualcd_boot(manager)
+        (conn, method, uri), kwargs = mock_http.call_args[0], mock_http.call_args[1]
+        assert method == "post"
+        buf = kwargs["data"]["ImportBuffer"]
+        assert 'ServerBoot.1#BootOnce">Enabled' in buf
+        assert "FirstBootDevice\">VCD-DVD" in buf
+        assert "\n" not in buf  # insignificant whitespace breaks the iDRAC
+
+    @patch("time.sleep")
+    def test_import_one_time_virtualcd_boot_retries_then_raises(self, mock_sleep, mock_idrac):
+        manager = mock_idrac["manager"]
+        oem = mock_idrac["oem"]
+        manager.identity = "iDRAC.Embedded.1"
+        job_resp = MagicMock()
+        job_resp.json.return_value = {
+            "Message": "Unable to import the Server Configuration Profile from the network share."}
+        oem._conn.get.return_value = job_resp
+        with patch("sushy_oem_idrac.asynchronous.http_call",
+                   return_value={"Id": "JID_1"}) as mock_http, \
+             patch.dict(os.environ, {"IDRAC_POWER_CYCLE_GAP_SEC": "1"}, clear=False):
+            with pytest.raises(idrac_sushy.InstallerError, match="Failed to stage"):
+                idrac_sushy.import_one_time_virtualcd_boot(
+                    manager, attempts=2, backoff_sec=0)
+        assert mock_http.call_count == 2
 
 
 # ---------------------------------------------------------------------------

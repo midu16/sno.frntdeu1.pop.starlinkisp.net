@@ -10,6 +10,12 @@ spec:
   # network is admin-managed (metal3 must not try to dedicate an interface —
   # that crashes the metal3 pod init container "metal3-static-ip-set").
   provisioningNetwork: Unmanaged
+  # The hub was installed agent-based (no Machine objects), so the baremetal
+  # operator cannot autodetect the provisioning NIC. Pin it to the hub node's
+  # eno1np0 MAC (the NIC that already holds 192.168.1.133/24); the metal3
+  # init container matches by MAC and becomes a no-op success.
+  provisioningMacAddresses:
+    - 84:16:0c:2a:83:fe
   provisioningIP: 192.168.1.133
   provisioningDHCPRange: 192.168.1.134,192.168.1.139
   provisioningNetworkCIDR: 192.168.1.0/24

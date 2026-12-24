@@ -8,5 +8,6 @@ resources:
   - 01_ai_config.yaml
   - 02_patch_provisioning.yaml
   - 03_mce_config.yaml
+  - 06_etc_hosts_spoke.yaml
 #  - 04_ptp_config.yaml
 #  - 05_logging_config.yaml

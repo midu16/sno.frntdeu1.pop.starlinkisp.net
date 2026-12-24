@@ -1,0 +1,24 @@
+---
+# /etc/hosts on the hub node must resolve the spoke cluster's API endpoints
+# (the lab has no DNS zone for *.frntdeu1.pop.starlinkisp.net — name
+# resolution is hosts-file based). Required by hive/ACM import after the
+# spoke install completes.
+apiVersion: machineconfiguration.openshift.io/v1
+kind: MachineConfig
+metadata:
+  annotations:
+    argocd.argoproj.io/sync-wave: "0"
+  labels:
+    machineconfiguration.openshift.io/role: master
+  name: 99-ztp-etc-hosts-spoke
+spec:
+  config:
+    ignition:
+      version: 3.2.0
+    storage:
+      files:
+        - path: /etc/hosts
+          mode: 420
+          overwrite: true
+          contents:
+            source: data:text/plain;charset=utf-8;base64,MTI3LjAuMC4xICAgbG9jYWxob3N0IGxvY2FsaG9zdC5sb2NhbGRvbWFpbiBsb2NhbGhvc3Q0IGxvY2FsaG9zdDQubG9jYWxkb21haW40Cjo6MSAgICAgICAgIGxvY2FsaG9zdCBsb2NhbGhvc3QubG9jYWxkb21haW4gbG9jYWxob3N0NiBsb2NhbGhvc3Q2LmxvY2FsZG9tYWluNgoxOTIuMTY4LjEuMTM0IGFwaS5zcG9rZS5mcm50ZGV1MS5wb3Auc3Rhcmxpbmtpc3AubmV0IGFwaS1pbnQuc3Bva2UuZnJudGRldTEucG9wLnN0YXJsaW5raXNwLm5ldA==

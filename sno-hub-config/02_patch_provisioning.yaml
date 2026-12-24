@@ -6,17 +6,13 @@ metadata:
     argocd.argoproj.io/sync-wave: "0"
   name: provisioning-configuration
 spec:
-  # SNO hub shares a single NIC for baremetal + provisioning traffic, so the
-  # network is admin-managed (metal3 must not try to dedicate an interface —
-  # that crashes the metal3 pod init container "metal3-static-ip-set").
-  provisioningNetwork: Unmanaged
-  # The hub was installed agent-based (no Machine objects), so the baremetal
-  # operator cannot autodetect the provisioning NIC. Pin it to the hub node's
-  # eno1np0 MAC (the NIC that already holds 192.168.1.133/24); the metal3
-  # init container matches by MAC and becomes a no-op success.
-  provisioningMacAddresses:
-    - 84:16:0c:2a:83:fe
-  provisioningIP: 192.168.1.133
-  provisioningDHCPRange: 192.168.1.134,192.168.1.139
-  provisioningNetworkCIDR: 192.168.1.0/24
+  # SNO hub, single shared NIC for baremetal + provisioning traffic.
+  # Disabled = no provisioning network management at all: the metal3 pod's
+  # "metal3-static-ip-set" init and dnsmasq are NOT rendered (Unmanaged still
+  # rendered them; the init script touching eno1np0 correlates with the host
+  # losing all connectivity ~6 min after boot). ironic/httpd still serve
+  # virtual-media provisioning over the node's existing network, which is all
+  # the agent-based spoke (static nmstate IPs) needs.
+  # NOTE: do NOT set provisioningMacAddresses on this cluster.
+  provisioningNetwork: Disabled
   watchAllNamespaces: true

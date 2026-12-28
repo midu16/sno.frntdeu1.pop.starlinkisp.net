@@ -72,8 +72,6 @@ on:
         required: false
         default: "true"
         type: string
-  push:
-    branches: [main]
 
 defaults:
   run:

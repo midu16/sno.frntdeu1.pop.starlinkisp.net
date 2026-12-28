@@ -39,7 +39,7 @@ metadata:
 spec:
   # mirrorRegistryRef removed: no mirrors on this cluster (see custom-registries).
   # osImages removed: the 4.21 RHCOS URLs pointed at the 5G-lab webcache.
-  # Re-add 5.0.3/RHCOS 10.2 entries here once a rootfs image is staged on
+  # Re-add 5.0.0-ec.6/RHCOS entries here once a rootfs image is staged on
   # the local webcache (192.168.1.22:8080).
   databaseStorage:
     storageClassName: lvms-vg1
@@ -61,8 +61,13 @@ kind: ClusterImageSet
 metadata:
   annotations:
     argocd.argoproj.io/sync-wave: "4"
-  name: openshift-v5.0.3
+  name: openshift-v5.0.0-ec.6
 spec:
   # Public release image (this cluster is internet-connected). Verify the
   # tag exists before syncing; disconnected 4.21 sets removed.
-  releaseImage: quay.io/openshift-release-dev/ocp-release:5.0.3-x86_64
+  # INV-011: hub targets 5.0.0-ec.6; the spoke must stay within the
+  # supported version skew of the hub, so the spoke installs the same
+  # release. NOTE: the spoke repo's AgentClusterInstall references this
+  # ClusterImageSet by name (imageSetRef) — spoke squads must align their
+  # imageSetRef to this name in Stage 3 (gated behind hub_ready).
+  releaseImage: quay.io/openshift-release-dev/ocp-release:5.0.0-ec.6-x86_64

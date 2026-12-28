@@ -3,6 +3,12 @@
 # (the lab has no DNS zone for *.frntdeu1.pop.starlinkisp.net — name
 # resolution is hosts-file based). Required by hive/ACM import after the
 # spoke install completes.
+#
+# The spoke is single-node: its static node IP 192.168.1.134 (NmStateConfig)
+# serves the API (api/api-int) AND router-based ingress (*.apps.spoke), so
+# the apps hosts named below resolve to the same address. hosts(5) cannot
+# express wildcards — add further *.apps.spoke hosts to the last line as
+# needed (INV-010: no wildcard DNS may be assumed anywhere).
 apiVersion: machineconfiguration.openshift.io/v1
 kind: MachineConfig
 metadata:
@@ -21,4 +27,4 @@ spec:
           mode: 420
           overwrite: true
           contents:
-            source: data:text/plain;charset=utf-8;base64,MTI3LjAuMC4xICAgbG9jYWxob3N0IGxvY2FsaG9zdC5sb2NhbGRvbWFpbiBsb2NhbGhvc3Q0IGxvY2FsaG9zdDQubG9jYWxkb21haW40Cjo6MSAgICAgICAgIGxvY2FsaG9zdCBsb2NhbGhvc3QubG9jYWxkb21haW4gbG9jYWxob3N0NiBsb2NhbGhvc3Q2LmxvY2FsZG9tYWluNgoxOTIuMTY4LjEuMTM0IGFwaS5zcG9rZS5mcm50ZGV1MS5wb3Auc3Rhcmxpbmtpc3AubmV0IGFwaS1pbnQuc3Bva2UuZnJudGRldTEucG9wLnN0YXJsaW5raXNwLm5ldA==
+            source: data:text/plain;charset=utf-8;base64,MTI3LjAuMC4xICAgbG9jYWxob3N0IGxvY2FsaG9zdC5sb2NhbGRvbWFpbiBsb2NhbGhvc3Q0IGxvY2FsaG9zdDQubG9jYWxkb21haW40Cjo6MSAgICAgICAgIGxvY2FsaG9zdCBsb2NhbGhvc3QubG9jYWxkb21haW4gbG9jYWxob3N0NiBsb2NhbGhvc3Q2LmxvY2FsZG9tYWluNgoxOTIuMTY4LjEuMTM0IGFwaS5zcG9rZS5mcm50ZGV1MS5wb3Auc3Rhcmxpbmtpc3AubmV0IGFwaS1pbnQuc3Bva2UuZnJudGRldTEucG9wLnN0YXJsaW5raXNwLm5ldAoxOTIuMTY4LjEuMTM0IGNvbnNvbGUtb3BlbnNoaWZ0LWNvbnNvbGUuYXBwcy5zcG9rZS5mcm50ZGV1MS5wb3Auc3Rhcmxpbmtpc3AubmV0IG9hdXRoLW9wZW5zaGlmdC5hcHBzLnNwb2tlLmZybnRkZXUxLnBvcC5zdGFybGlua2lzcC5uZXQgZG93bmxvYWRzLW9wZW5zaGlmdC1jb25zb2xlLmFwcHMuc3Bva2UuZnJudGRldTEucG9wLnN0YXJsaW5raXNwLm5ldAo=

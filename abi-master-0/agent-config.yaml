@@ -1,6 +1,7 @@
 apiVersion: v1alpha1
+kind: AgentConfig
 metadata:
-  name: sno
+  name: sno-hub
 rendezvousIP: 192.168.1.133
 additionalNTPSources:
   - 192.168.1.21

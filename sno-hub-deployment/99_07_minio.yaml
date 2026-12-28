@@ -23,16 +23,18 @@ spec:
   storageClassName: lvms-vg1
   volumeMode: Filesystem
 ---
-kind: Secret
-apiVersion: v1
-metadata:
-  name: minio-secret
-  namespace: minio
-stringData:
-  # change the username and password to your own values.
-  # ensure that the user is at least 3 characters long and the password at least 8
-  minio_root_user: minio
-  minio_root_password: raspberry
+# INV-004 (zero secrets in git): the minio-secret object is intentionally
+# NOT stored in this repository. The Deployment below consumes it by name
+# via secretKeyRef (a Secret reference; no credential material in git).
+# Create it out-of-band on the hub before the minio pod rolls out, with
+# credentials supplied from environment variables:
+#
+#   MINIO_ROOT_USER=<user> MINIO_ROOT_PASSWORD=<pass> \
+#     oc -n minio create secret generic minio-secret \
+#       --from-literal=minio_root_user="$MINIO_ROOT_USER" \
+#       --from-literal=minio_root_password="$MINIO_ROOT_PASSWORD"
+#
+# (user >= 3 chars, password >= 8 chars, per upstream MinIO requirements)
 ---
 kind: Deployment
 apiVersion: apps/v1

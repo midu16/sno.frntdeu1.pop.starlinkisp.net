@@ -18,14 +18,16 @@
 apiVersion: sno.infra/v1
 kind: SNOClusterState
 metadata:
-  # install-config clusterName / baseDomain (cluster FQDN: sno.frntdeu1.pop.starlinkisp.net)
-  name: sno
+  # install-config clusterName / baseDomain (cluster FQDN: sno-hub.frntdeu1.pop.starlinkisp.net).
+  # Completes the deliberate rename started in 159b7e2 ("sno" -> "sno-hub");
+  # abi-master-0/install-config.yaml + agent-config.yaml now agree on this name.
+  name: sno-hub
   baseDomain: frntdeu1.pop.starlinkisp.net
 spec:
   openshift:
     # GA / pre-GA version (X.Y.Z[-ec/fc/rc.N]). For CI nightlies or mirrored
     # images set releaseImage to the full pullspec instead (it wins).
-    version: "5.0.2"
+    version: "5.0.0-ec.6"
     # pull secret (docker config.json) — referenced, never embedded
     pullSecretFile: ~/.docker/config.json
     # node SSH public key — referenced, never embedded

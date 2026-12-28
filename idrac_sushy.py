@@ -1534,11 +1534,130 @@ def _idrac_ca_bundle() -> str:
     return path
 
 
+def _idrac_tls_name() -> str:
+    """Return the TLS server name (certificate CN) from IDRAC_TLS_NAME.
+
+    The factory iDRAC certificate is self-signed with a CN (e.g.
+    idrac-8SD6GK2) and NO subjectAltName. RFC 6125 hostname matching for
+    an https://<ip> URL requires an IP SAN, which the factory cert
+    lacks, and urllib3 2.x performs no CN fallback — the default
+    requests stack cannot verify this endpoint at all (it fails with
+    "IP address mismatch" / "no appropriate subjectAltName"). Full TLS
+    verification therefore connects via the certificate's CN: chain
+    validation against the exported bundle, hostname (CN) checked in the
+    TLS handshake, TLS 1.2 floor. Fail closed when the name is missing.
+    """
+    name = os.environ.get("IDRAC_TLS_NAME", "").strip()
+    if not name:
+        raise InstallerError(
+            "IDRAC_TLS_NAME is not set: the iDRAC factory certificate has "
+            "no subjectAltName, so verification must connect via its CN. "
+            "Export IDRAC_TLS_NAME=<CN from the exported certificate> "
+            "(openssl x509 -subject) and retry."
+        )
+    return name
+
+
+def _pin_tls_name(name: str, ip: str) -> None:
+    """Map the iDRAC certificate CN to its IP inside this process only.
+
+    The lab has no DNS entry for the iDRAC CN; the mapping is installed on
+    socket.getaddrinfo (never /etc/hosts) and only rewrites the exact CN
+    string to the configured iDRAC IP.
+    """
+    target = name.lower()
+    orig = socket.getaddrinfo
+    if getattr(orig, "_idrac_tls_pinned", False):
+        return
+
+    def _resolve(host, *args, **kwargs):
+        if isinstance(host, str) and host.lower() == target:
+            host = ip
+        return orig(host, *args, **kwargs)
+
+    _resolve._idrac_tls_pinned = True
+    socket.getaddrinfo = _resolve
+
+
+def _idrac_tls_adapter(ca_bundle: str):
+    """Build a requests adapter that fully verifies the iDRAC endpoint.
+
+    Verification stays enabled end-to-end: the peer certificate must chain
+    to the exported CA bundle (which contains exactly the exported iDRAC
+    certificate, making chain validation a certificate pin), the hostname
+    (CN) is checked inside the TLS handshake, and TLS < 1.2 is refused.
+    TLS verification is never silently disabled (INV-002).
+    """
+    from requests.adapters import HTTPAdapter
+
+    class _VerifiedTLSAdapter(HTTPAdapter):
+        def __init__(self, bundle):
+            self._bundle = bundle
+            super().__init__()
+
+        def init_poolmanager(self, *args, **kwargs):
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            ctx.load_verify_locations(self._bundle)
+            ctx.verify_mode = ssl.CERT_REQUIRED
+            ctx.check_hostname = True
+            ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+            kwargs["ssl_context"] = ctx
+            return super().init_poolmanager(*args, **kwargs)
+
+    return _VerifiedTLSAdapter(ca_bundle)
+
+
+def _assert_cert_fingerprint(der: bytes, expected: str) -> None:
+    """Fail closed unless the peer certificate DER matches the pin."""
+    fp = hashlib.sha256(der).hexdigest()
+    if fp != expected.lower():
+        raise InstallerError(
+            f"iDRAC certificate SHA-256 mismatch: expected {expected}, "
+            f"got {fp}"
+        )
+
+
+def _verify_idrac_cert_pin(ip: str, ca_bundle: str) -> None:
+    """Optional SHA-256 pin check of the iDRAC certificate.
+
+    When IDRAC_CERT_SHA256 is set, open a chain-verified TLS connection
+    before any authenticated request and compare the presented
+    certificate's SHA-256 against the pinned value. Unset = chain
+    verification against the exact-cert bundle only (already a pin).
+    """
+    expected = os.environ.get("IDRAC_CERT_SHA256", "").strip()
+    if not expected:
+        return
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.load_verify_locations(ca_bundle)
+    ctx.verify_mode = ssl.CERT_REQUIRED
+    ctx.check_hostname = False  # identity is pinned by fingerprint below
+    try:
+        with socket.create_connection((ip, 443), timeout=15) as sock:
+            with ctx.wrap_socket(sock) as tls:
+                der = tls.getpeercert(binary_form=True)
+    except OSError as e:
+        raise InstallerError(f"iDRAC TLS verification failed: {e}")
+    _assert_cert_fingerprint(der, expected)
+
+
 def connect(ip, user, password):
     sushy = _get_sushy()
+    ca_bundle = _idrac_ca_bundle()
+    tls_name = _idrac_tls_name()
+    _pin_tls_name(tls_name, ip)
+    _verify_idrac_cert_pin(ip, ca_bundle)
+    conn = sushy.connector.Connector(f"https://{tls_name}", verify=ca_bundle)
+    session = getattr(conn, "_session", None)
+    if session is None or not hasattr(session, "mount"):
+        raise InstallerError(
+            "sushy Connector does not expose a mountable requests session; "
+            "cannot enforce verified TLS for the iDRAC connection"
+        )
+    session.mount("https://", _idrac_tls_adapter(ca_bundle))
     root = sushy.Sushy(
-        f"https://{ip}", username=user, password=password,
-        verify=_idrac_ca_bundle(),
+        f"https://{tls_name}", username=user, password=password,
+        connector=conn,
     )
     managers = root.get_manager_collection().get_members()
     if not managers:

@@ -25,18 +25,32 @@ import idrac_sushy
 # Fixtures
 # ---------------------------------------------------------------------------
 
+@pytest.fixture(scope="session")
+def _real_ca_pem(tmp_path_factory):
+    """A real self-signed PEM (the verified-TLS adapter actually loads it)."""
+    ca = tmp_path_factory.mktemp("ca") / "idrac-ca.pem"
+    subprocess.run(
+        ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-keyout", "/dev/null",
+         "-out", str(ca), "-nodes", "-subj", "/CN=idrac-test", "-days", "1"],
+        check=True, capture_output=True,
+    )
+    return ca
+
+
 @pytest.fixture(autouse=True)
-def idrac_ca_bundle(tmp_path):
-    """Provide a valid IDRAC_CA_BUNDLE for every test.
+def idrac_ca_bundle(_real_ca_pem):
+    """Provide a valid IDRAC_CA_BUNDLE + IDRAC_TLS_NAME for every test.
 
     connect() refuses to talk to the iDRAC without a CA bundle (INV-002:
-    TLS verification is never disabled). Tests that exercise the
+    TLS verification is never disabled) and needs the certificate CN as
+    the TLS name (the factory cert has no subjectAltName). The adapter
+    performs a real ssl load_verify_locations on the bundle, so a real
+    PEM is generated once per session. Tests that exercise the
     fail-closed paths override this with their own patch.dict.
     """
-    ca = tmp_path / "idrac-ca.pem"
-    ca.write_text("-----BEGIN CERTIFICATE-----\n", encoding="utf-8")
-    with patch.dict(os.environ, {"IDRAC_CA_BUNDLE": str(ca)}):
-        yield str(ca)
+    env = {"IDRAC_CA_BUNDLE": str(_real_ca_pem), "IDRAC_TLS_NAME": "idrac-test"}
+    with patch.dict(os.environ, env):
+        yield str(_real_ca_pem)
 
 
 @pytest.fixture
@@ -937,18 +951,43 @@ class TestMcRemediation:
 # ---------------------------------------------------------------------------
 
 class TestIDRACConnect:
-    def test_connect_verifies_against_ca_bundle(self, mock_idrac, tmp_path):
-        ca = tmp_path / "idrac-ca.pem"
-        ca.write_text("-----BEGIN CERTIFICATE-----\n", encoding="utf-8")
+    def test_connect_verifies_against_ca_bundle(self, mock_idrac, idrac_ca_bundle):
+        env = {"IDRAC_CA_BUNDLE": idrac_ca_bundle,
+               "IDRAC_TLS_NAME": "idrac-test"}
         with patch.object(idrac_sushy, "_get_sushy", return_value=mock_idrac["sushy"]), \
-                patch.dict(os.environ, {"IDRAC_CA_BUNDLE": str(ca)}):
+                patch.dict(os.environ, env):
             root, manager, system = idrac_sushy.connect("1.2.3.4", "root", "pass")
-        mock_idrac["sushy"].Sushy.assert_called_once_with(
-            "https://1.2.3.4", username="root", password="pass", verify=str(ca),
+        sushy_mod = mock_idrac["sushy"]
+        conn = sushy_mod.connector.Connector.return_value
+        sushy_mod.connector.Connector.assert_called_once_with(
+            "https://idrac-test", verify=env["IDRAC_CA_BUNDLE"])
+        sushy_mod.Sushy.assert_called_once_with(
+            "https://idrac-test", username="root", password="pass",
+            connector=conn,
         )
+        conn._session.mount.assert_called_once()
+        mounted_args = conn._session.mount.call_args[0]
+        assert mounted_args[0] == "https://"
         assert root == mock_idrac["root"]
         assert manager == mock_idrac["manager"]
         assert system == mock_idrac["system"]
+
+    def test_connect_fails_closed_without_tls_name(self, mock_idrac):
+        with patch.dict(os.environ, {"IDRAC_TLS_NAME": ""}), \
+                patch.object(idrac_sushy, "_get_sushy", return_value=mock_idrac["sushy"]):
+            with pytest.raises(idrac_sushy.InstallerError) as exc:
+                idrac_sushy.connect("1.2.3.4", "root", "pass")
+        assert "IDRAC_TLS_NAME" in str(exc.value)
+        mock_idrac["sushy"].Sushy.assert_not_called()
+
+    def test_assert_cert_fingerprint_rejects_mismatch(self):
+        with pytest.raises(idrac_sushy.InstallerError):
+            idrac_sushy._assert_cert_fingerprint(b"der-bytes", "0" * 64)
+
+    def test_assert_cert_fingerprint_accepts_match(self):
+        der = b"der-bytes"
+        fp = __import__("hashlib").sha256(der).hexdigest()
+        idrac_sushy._assert_cert_fingerprint(der, fp.upper())
 
     def test_connect_fails_closed_without_bundle(self, mock_idrac):
         with patch.dict(os.environ, {"IDRAC_CA_BUNDLE": ""}), \

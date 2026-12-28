@@ -35,6 +35,14 @@ export IDRAC_USER
 # First-time .21 -> .22 webcache key exchange only (never the iDRAC password).
 export WEBCACHE_PW
 
+# iDRAC TLS verification (INV-002): exported by the operator. The factory
+# iDRAC certificate is self-signed with no subjectAltName, so verified TLS
+# requires the exported CA bundle, its CN as the connection name, and
+# (recommended) the certificate SHA-256 pin. See idrac_sushy.connect().
+export IDRAC_CA_BUNDLE
+export IDRAC_TLS_NAME
+export IDRAC_CERT_SHA256
+
 export INSTALL_WAIT_ATTEMPTS
 export REMEDIATION_INSTALL_WAIT_ATTEMPTS
 export API_READY_WAIT_SEC

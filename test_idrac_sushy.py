@@ -1537,6 +1537,21 @@ class TestCLI:
         args = self._parse(["status"])
         assert args.command == "status"
 
+    def test_parse_state_after_subcommand(self):
+        # Makefile lifecycle form: `verify-iso --state <path>` (used to exit 2).
+        args = self._parse(["verify-iso", "--state", "custom/state.yaml"])
+        assert args.command == "verify-iso"
+        assert args.state == "custom/state.yaml"
+
+    def test_parse_state_before_subcommand(self):
+        args = self._parse(["--state", "custom/state.yaml", "verify-iso"])
+        assert args.command == "verify-iso"
+        assert args.state == "custom/state.yaml"
+
+    def test_parse_state_default(self):
+        args = self._parse(["verify-iso"])
+        assert args.state == "config/sno-state.yaml"
+
     def test_parse_eject(self):
         args = self._parse(["eject"])
         assert args.command == "eject"

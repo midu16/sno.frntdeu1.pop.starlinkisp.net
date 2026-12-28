@@ -2608,6 +2608,22 @@ def build_parser():
     _add_mc_remediation_args(p_full)
     _add_api_ready_args(p_full)
 
+    # `--state` must be usable on either side of the subcommand. The Makefile
+    # lifecycle recipes (preflight, prepare-configs, build-iso, copy-iso,
+    # verify-iso, insert, deploy, wait-install, ...) pass it AFTER the
+    # subcommand, but argparse routes post-subcommand options to the
+    # subparser, which did not know `--state` and aborted with exit 2
+    # ("unrecognized arguments: --state ..."). Register `--state` on every
+    # subparser with default=SUPPRESS so an after-form value lands in
+    # args.state while a main-parser (before-form) value is never clobbered.
+    for _sub_parser in sub.choices.values():
+        _sub_parser.add_argument(
+            "--state",
+            dest="state",
+            default=argparse.SUPPRESS,
+            help="Path to the desired-state YAML (same as the top-level --state)",
+        )
+
     return parser
 
 

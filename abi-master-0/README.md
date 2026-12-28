@@ -1,13 +1,13 @@
 # OpenShift Single Node OpenShift (SNO) Configuration
 
-This directory contains the configuration files for deploying an OpenShift Single Node OpenShift cluster named `sno` on the `frntdeu1.pop.starlinkisp.net` domain.
+This directory contains the configuration files for deploying an OpenShift Single Node OpenShift cluster named `sno-hub` on the `frntdeu1.pop.starlinkisp.net` domain.
 
 ## Overview
 
 This SNO configuration is designed for a single master node deployment with various operators and customizations pre-installed. The cluster is configured with:
 
 - **Base Domain**: `frntdeu1.pop.starlinkisp.net`
-- **Cluster Name**: `sno`
+- **Cluster Name**: `sno-hub`
 - **Node Hostname**: `master-0`
 - **Network**: `192.168.1.0/24` with static IP `192.168.1.133`
 - **Architecture**: AMD64
@@ -18,11 +18,11 @@ This SNO configuration is designed for a single master node deployment with vari
 graph TB
     subgraph "External Network"
         GW[Gateway<br/>192.168.1.1]
-        DNS[DNS Server<br/>192.168.1.1]
+        DNS[DNS Server<br/>192.168.1.22]
         NTP[NTP Server<br/>192.168.1.21]
     end
 
-    subgraph "SNO Cluster: sno.frntdeu1.pop.starlinkisp.net"
+    subgraph "SNO Cluster: sno-hub.frntdeu1.pop.starlinkisp.net"
         subgraph "master-0 Node (192.168.1.133)"
             subgraph "Control Plane"
                 API[OpenShift API Server]
@@ -50,7 +50,7 @@ graph TB
             subgraph "Storage"
                 ROOT[Root Device<br/>/dev/disk/by-path/pci-0000:02:00.0-scsi-0:0:0:0]
                 LVMVOL[LVM Volumes]
-                MINIOPV[MinIO PVC<br/>100Gi]
+                MINIOPV[MinIO PVC<br/>50Gi]
             end
             
             subgraph "Network Interface"
@@ -122,13 +122,19 @@ graph TB
 
 ```
 abi-master-0/
-├── agent-config.yaml          # Assisted Installer agent configuration
+├── agent-config.yaml          # Agent-based installer node config (kind: AgentConfig)
 ├── install-config.yaml        # OpenShift installation configuration
 ├── extra-manifests/           # Additional operators and configurations
+│   ├── node-exporter-zoneinfo/ # Supplementary node_exporter (own kustomization)
 │   ├── operator-config/       # Operator configuration manifests
 │   └── operator-install/      # Operator installation manifests
-└── openshift/                 # OpenShift-specific configurations
+├── gitops/                    # Hub ArgoCD Applications + ArgoCD controller patch
+└── openshift/                 # OpenShift-specific MachineConfigs
 ```
+
+The ZTP configuration layer (`sno-hub-config/`) and the numbered Day-2
+operator deployment stack (`sno-hub-deployment/`) live at the repository
+root, next to this directory.
 
 ## Configuration Files
 
@@ -144,19 +150,24 @@ abi-master-0/
 The following operators are configured for installation:
 
 1. **`99_01_argo.yaml`** - ArgoCD GitOps Operator
-2. **`99_02_logging.yaml`** - OpenShift Logging (ELK Stack)
-3. **`99_03_lvms.yaml`** - Logical Volume Manager Storage
-4. **`99_04_ptp.yaml`** - Precision Time Protocol
-5. **`99_05_sriov.yaml`** - Single Root I/O Virtualization
-6. **`99_06_quay.yaml`** - Red Hat Quay Container Registry
-7. **`99_07_minio.yaml`** - MinIO Object Storage
+
+The numbered Day-2 operator subscriptions live in the repo-root
+`sno-hub-deployment/` directory (LVMS `99_03`, ACM `99_06`, MinIO
+`99_07`, MCE `99_11`, TALM `99_13`, plus dormant logging/PTP/SR-IOV/
+Lightspeed/RHOAI/SNR/cert-manager entries that are currently commented
+out of its `kustomization.yaml`).
 
 #### Operator Configuration (`extra-manifests/operator-config/`)
 
 - **`lvms-lvm-cluster.yaml`** - LVM Storage cluster configuration
 - **`monitoring-config-cm.yaml`** - Monitoring configuration
-- **`odf-mcg.yaml`** - OpenShift Data Foundation Multi-Cloud Gateway
 - **`sriov-config-netdevice-eno2np1.yaml`** - SR-IOV network device configuration
+- **`supported-nic-ids.yaml`** - Supported SR-IOV NIC identifiers
+
+A supplementary node_exporter (zoneinfo collectors) is provided under
+`extra-manifests/node-exporter-zoneinfo/` with its own kustomization;
+the hub ArgoCD Applications and the ArgoCD controller patch live under
+`gitops/`.
 
 ### OpenShift Configurations (`openshift/`)
 
@@ -174,7 +185,7 @@ Various OpenShift-specific configurations including:
 - **Management Network**: `192.168.1.0/24`
 - **Node IP**: `192.168.1.133`
 - **Gateway**: `192.168.1.1`
-- **DNS Server**: `192.168.1.1`
+- **DNS Server**: `192.168.1.22` (local dnsmasq; the gateway `192.168.1.1` remains the default route)
 - **NTP Server**: `192.168.1.21`
 - **Interface**: `eno1np0` (MAC: `84:16:0c:2a:83:fe`)
 
@@ -182,7 +193,7 @@ Various OpenShift-specific configurations including:
 
 - **Root Device**: `/dev/disk/by-path/pci-0000:02:00.0-scsi-0:0:0:0`
 - **LVM Storage**: Configured for local storage management
-- **MinIO**: 100Gi persistent volume for object storage
+- **MinIO**: 50Gi persistent volume for object storage
 
 ## Deployment
 
@@ -190,8 +201,8 @@ This configuration is designed to work with the Assisted Installer for OpenShift
 
 ## Security Notes
 
-- The configuration includes pull secrets for accessing Red Hat registries
-- SSH keys are configured for cluster access
+- The pull secret and SSH key are **referenced** by local path and resolved at run time — never committed (INV-004: zero secrets in git)
+- SSH public keys are referenced by path and injected at install time
 - FIPS mode is disabled by default
 - Various security-related configurations are applied through the OpenShift manifests
 

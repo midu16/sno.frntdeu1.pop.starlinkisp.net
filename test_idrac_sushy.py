@@ -25,6 +25,20 @@ import idrac_sushy
 # Fixtures
 # ---------------------------------------------------------------------------
 
+@pytest.fixture(autouse=True)
+def idrac_ca_bundle(tmp_path):
+    """Provide a valid IDRAC_CA_BUNDLE for every test.
+
+    connect() refuses to talk to the iDRAC without a CA bundle (INV-002:
+    TLS verification is never disabled). Tests that exercise the
+    fail-closed paths override this with their own patch.dict.
+    """
+    ca = tmp_path / "idrac-ca.pem"
+    ca.write_text("-----BEGIN CERTIFICATE-----\n", encoding="utf-8")
+    with patch.dict(os.environ, {"IDRAC_CA_BUNDLE": str(ca)}):
+        yield str(ca)
+
+
 @pytest.fixture
 def default_args():
     """Minimal argparse-like namespace with all defaults populated."""
@@ -923,15 +937,34 @@ class TestMcRemediation:
 # ---------------------------------------------------------------------------
 
 class TestIDRACConnect:
-    def test_connect_returns_objects(self, mock_idrac):
-        with patch.object(idrac_sushy, "_get_sushy", return_value=mock_idrac["sushy"]):
+    def test_connect_verifies_against_ca_bundle(self, mock_idrac, tmp_path):
+        ca = tmp_path / "idrac-ca.pem"
+        ca.write_text("-----BEGIN CERTIFICATE-----\n", encoding="utf-8")
+        with patch.object(idrac_sushy, "_get_sushy", return_value=mock_idrac["sushy"]), \
+                patch.dict(os.environ, {"IDRAC_CA_BUNDLE": str(ca)}):
             root, manager, system = idrac_sushy.connect("1.2.3.4", "root", "pass")
         mock_idrac["sushy"].Sushy.assert_called_once_with(
-            "https://1.2.3.4", username="root", password="pass", verify=False,
+            "https://1.2.3.4", username="root", password="pass", verify=str(ca),
         )
         assert root == mock_idrac["root"]
         assert manager == mock_idrac["manager"]
         assert system == mock_idrac["system"]
+
+    def test_connect_fails_closed_without_bundle(self, mock_idrac):
+        with patch.dict(os.environ, {"IDRAC_CA_BUNDLE": ""}), \
+                patch.object(idrac_sushy, "_get_sushy", return_value=mock_idrac["sushy"]):
+            with pytest.raises(idrac_sushy.InstallerError) as exc:
+                idrac_sushy.connect("1.2.3.4", "root", "pass")
+        assert "IDRAC_CA_BUNDLE" in str(exc.value)
+        mock_idrac["sushy"].Sushy.assert_not_called()
+
+    def test_connect_fails_closed_missing_bundle_file(self, mock_idrac, tmp_path):
+        missing = tmp_path / "missing-ca.pem"
+        with patch.dict(os.environ, {"IDRAC_CA_BUNDLE": str(missing)}), \
+                patch.object(idrac_sushy, "_get_sushy", return_value=mock_idrac["sushy"]):
+            with pytest.raises(idrac_sushy.InstallerError):
+                idrac_sushy.connect("1.2.3.4", "root", "pass")
+        mock_idrac["sushy"].Sushy.assert_not_called()
 
 
 class TestFindCDDevice:

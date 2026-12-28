@@ -1512,9 +1512,34 @@ def cmd_copy_iso(args):
 # iDRAC operations (sushy)
 # ---------------------------------------------------------------------------
 
+def _idrac_ca_bundle() -> str:
+    """Return the iDRAC TLS CA bundle path from IDRAC_CA_BUNDLE (fail closed).
+
+    The iDRAC serves a self-signed HTTPS certificate. TLS verification is
+    never disabled (INV-002): the operator exports the iDRAC certificate
+    (openssl s_client -connect <idrac-ip>:443 -showcerts), stores the bundle
+    outside git, and points the IDRAC_CA_BUNDLE env var at it. A missing
+    env var or file aborts the connection instead of falling back to
+    unverified TLS.
+    """
+    path = os.environ.get("IDRAC_CA_BUNDLE", "").strip()
+    if not path:
+        raise InstallerError(
+            "IDRAC_CA_BUNDLE is not set: refusing to talk to the iDRAC "
+            "without TLS verification. Export the iDRAC CA bundle path "
+            "(openssl s_client -connect <idrac-ip>:443 -showcerts) and retry."
+        )
+    if not Path(path).is_file():
+        raise InstallerError(f"IDRAC_CA_BUNDLE file not found: {path}")
+    return path
+
+
 def connect(ip, user, password):
     sushy = _get_sushy()
-    root = sushy.Sushy(f"https://{ip}", username=user, password=password, verify=False)
+    root = sushy.Sushy(
+        f"https://{ip}", username=user, password=password,
+        verify=_idrac_ca_bundle(),
+    )
     managers = root.get_manager_collection().get_members()
     if not managers:
         raise InstallerError("No Redfish managers found on BMC")

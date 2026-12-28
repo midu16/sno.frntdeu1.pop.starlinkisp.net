@@ -16,3 +16,13 @@ spec:
   # NOTE: do NOT set provisioningMacAddresses on this cluster.
   provisioningNetwork: Disabled
   watchAllNamespaces: true
+  # iDRAC8 vmedia-TLS cure (deploy window 2026-12-28, operator-authorized
+  # one-line change): three consecutive spoke boots stalled reading boot
+  # ISOs from ironic TLS vmedia endpoint (https://:6183 reverse proxy) -
+  # ~430KB / ~40KB / ~40KB sparse httpfs2 reads then silence, node never
+  # reached a bootable state. Lab-proven contrast: the same iDRAC8
+  # generation streamed 824MB from a plain-HTTP Apache webcache this
+  # morning and installed cleanly. Vendor knob: "DisableVirtualMediaTLS
+  # turns off TLS on the virtual media server, which may be required for
+  # hardware that cannot accept HTTPS links" (iDRAC8 fw 2.83.83.83).
+  disableVirtualMediaTLS: true

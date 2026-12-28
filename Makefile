@@ -115,8 +115,8 @@ help:
 	@echo "  Examples"
 	@echo "    make deps"
 	@echo "    make status IDRAC_PW='pass'"
-	@echo "    make install IDRAC_PW='pass' OCP_VERSION=5.0.2"
-	@echo "    make install RELEASE_IMAGE=registry.example.com/ocp-release:5.0.2-x86_64'
+	@echo "    make install IDRAC_PW='pass' OCP_VERSION=5.0.0-ec.6"
+	@echo "    make install RELEASE_IMAGE=registry.example.com/ocp-release:5.0.0-ec.6-x86_64"
 	@echo "    make deploy ISO_URL='http://192.168.1.22:8080/OSs/agent.x86_64.iso'"
 	@echo ""
 

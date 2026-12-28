@@ -12,7 +12,12 @@ spec:
   source:
     path: sno-hub-deployment
     repoURL: 'git@github.com:midu16/sno.frntdeu1.pop.starlinkisp.net.git'
-    targetRevision: fix/idrac-redfish-boot-1be29c9-alignment
+    # INV-011/INV-004: track the default branch. Pinning the transient
+    # fix/idrac-redfish-boot-1be29c9-alignment task branch would keep syncing
+    # pre-remediation sno-hub-config/sno-hub-deployment content (inline
+    # Loki/MinIO secrets, 5.0.3 ClusterImageSet) after the converged
+    # remediations merge to main.
+    targetRevision: main
   project: default
   syncPolicy:
     automated:
@@ -47,7 +52,8 @@ spec:
   source:
     path: sno-hub-config
     repoURL: 'git@github.com:midu16/sno.frntdeu1.pop.starlinkisp.net.git'
-    targetRevision: fix/idrac-redfish-boot-1be29c9-alignment
+    # INV-011/INV-004: track the default branch (see hub-operators-deployment).
+    targetRevision: main
   project: default
   syncPolicy:
     automated:

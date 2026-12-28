@@ -2630,9 +2630,15 @@ def build_parser():
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     # Common options
-    parser.add_argument("--ip", default=os.environ.get("IDRAC_IP", DEFAULTS["idrac_ip"]),
+    # NOTE: the Makefile bare-exports IDRAC_IP / IDRAC_USER, so under make
+    # these can exist in the environment as EMPTY strings. Treat empty as
+    # unset and fall back to the DEFAULTS (from config/sno-state.yaml), or
+    # `make deploy` connects to an empty iDRAC address.
+    parser.add_argument("--ip",
+                        default=os.environ.get("IDRAC_IP") or DEFAULTS["idrac_ip"],
                         help="iDRAC IP address (env: IDRAC_IP)")
-    parser.add_argument("--user", default=os.environ.get("IDRAC_USER", DEFAULTS["idrac_user"]),
+    parser.add_argument("--user",
+                        default=os.environ.get("IDRAC_USER") or DEFAULTS["idrac_user"],
                         help="iDRAC username (env: IDRAC_USER)")
     parser.add_argument("--password", default=os.environ.get("IDRAC_PW"),
                         help="iDRAC password (env: IDRAC_PW)")

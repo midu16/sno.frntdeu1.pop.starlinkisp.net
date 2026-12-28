@@ -1624,6 +1624,14 @@ class TestCLI:
         args = self._parse(["verify-iso"])
         assert args.state == "config/sno-state.yaml"
 
+    def test_parse_empty_idrac_env_falls_back_to_defaults(self):
+        # The Makefile bare-exports IDRAC_IP / IDRAC_USER; make passes them
+        # as EMPTY strings. Empty must behave like unset (DEFAULTS win).
+        with patch.dict(os.environ, {"IDRAC_IP": "", "IDRAC_USER": ""}):
+            args = self._parse(["status"])
+        assert args.ip == "192.168.1.228"
+        assert args.user == "root"
+
     def test_parse_eject(self):
         args = self._parse(["eject"])
         assert args.command == "eject"
